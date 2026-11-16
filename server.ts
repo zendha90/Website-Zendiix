@@ -66,6 +66,7 @@ const app = express();
         footerAboutText: "Zendiix hadir memberikan solusi produk softlens premium untuk menunjang keindahan dan kesehatan mata dengan standarisasi kualitas tinggi bagi para pecinta fashion optik."
       }
     ],
+    dsHppCatalog: null,
     reviews: [
       {
         id: "rev-1",
@@ -149,6 +150,9 @@ const app = express();
         }
         if (parsed.reviews) {
           fallbackData.reviews = parsed.reviews;
+        }
+        if (parsed.dsHppCatalog !== undefined) {
+          fallbackData.dsHppCatalog = parsed.dsHppCatalog;
         }
       } else {
         saveFallbackData();
@@ -772,6 +776,59 @@ const app = express();
       fallbackData.settings[0] = { id: 'branding', ...data, updatedAt: new Date().toISOString() };
       saveFallbackData();
       res.json({ id: 'branding', ...data });
+    }
+  });
+
+  // DS HPP Reference Catalog (Nama Produk & Harga Beli)
+  app.get('/api/ds-hpp-catalog', async (req, res) => {
+    try {
+      if (!isDbOnline) {
+        return res.json(fallbackData.dsHppCatalog || null);
+      }
+      const result = await getCached('ds_hpp_catalog', () =>
+        db.select().from(settings).where(eq(settings.id, 'ds_hpp_catalog')).limit(1),
+        180000
+      );
+      if (result[0] && Array.isArray(result[0].announcementTexts)) {
+        return res.json(result[0].announcementTexts);
+      }
+      res.json(fallbackData.dsHppCatalog || null);
+    } catch (error) {
+      console.error('Error fetching ds_hpp_catalog, returning fallback:', error);
+      res.json(fallbackData.dsHppCatalog || null);
+    }
+  });
+
+  app.post('/api/ds-hpp-catalog', async (req, res) => {
+    const items = Array.isArray(req.body?.items) ? req.body.items : (Array.isArray(req.body) ? req.body : []);
+    try {
+      fallbackData.dsHppCatalog = items;
+      if (!isDbOnline) {
+        saveFallbackData();
+        return res.json(items);
+      }
+
+      await runDbWrite(async () => {
+        await db.insert(settings)
+          .values({
+            id: 'ds_hpp_catalog',
+            announcementTexts: items,
+            logoText: 'DS_HPP_CATALOG',
+            footerAboutText: 'Daftar Referensi HPP Dropship (Nama Produk & Harga Beli)'
+          })
+          .onDuplicateKeyUpdate({
+            set: { announcementTexts: items, updatedAt: new Date() }
+          });
+      });
+      clearCache('ds_hpp_catalog');
+      saveFallbackData();
+      res.json(items);
+    } catch (error) {
+      console.error('Error saving ds_hpp_catalog to DB, saving locally:', error);
+      tripDbCircuit(`Error updating ds_hpp_catalog: ${error}`);
+      fallbackData.dsHppCatalog = items;
+      saveFallbackData();
+      res.json(items);
     }
   });
 

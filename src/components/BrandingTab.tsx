@@ -107,32 +107,32 @@ export const BrandingTab: React.FC<BrandingTabProps> = ({ branding, banners }) =
   };
 
   return (
-    <div className="col-span-12 flex flex-col pt-8 animate-fade-in font-sans pb-20">
-      <div className="bg-white border-4 border-slate-900 shadow-[12px_12px_0px_0px_#0f172a] overflow-hidden">
+    <div className="md:col-span-12 flex flex-col pt-1 md:pt-8 animate-fade-in font-sans pb-10 md:pb-20 min-w-0">
+      <div className="bg-white border-2 md:border-4 border-slate-900 shadow-[4px_4px_0px_0px_#0f172a] md:shadow-[12px_12px_0px_0px_#0f172a] overflow-hidden">
         {/* Header */}
-        <div className="p-8 border-b-4 border-slate-900 bg-slate-50">
-          <div className="flex flex-col md:flex-row md:items-center justify-between gap-6">
+        <div className="p-4 md:p-8 border-b-2 md:border-b-4 border-slate-900 bg-slate-50">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 md:gap-6">
             <div>
-              <h2 className="text-3xl font-black text-slate-900 uppercase tracking-tighter flex items-center gap-3">
-                <Layout className="w-10 h-10 border-4 border-slate-900 bg-white p-1.5 shadow-[4px_4px_0px_0px_#0f172a]" />
+              <h2 className="text-xl sm:text-2xl md:text-3xl font-black text-slate-900 uppercase tracking-tighter flex items-center gap-2.5 md:gap-3">
+                <Layout className="w-8 h-8 md:w-10 md:h-10 border-2 md:border-4 border-slate-900 bg-white p-1 md:p-1.5 shadow-[2px_2px_0px_0px_#0f172a] md:shadow-[4px_4px_0px_0px_#0f172a] shrink-0" />
                 Branding & Banner
               </h2>
-              <p className="text-sm font-bold text-slate-500 uppercase tracking-widest mt-2">
+              <p className="text-xs md:text-sm font-bold text-slate-500 uppercase tracking-wider md:tracking-widest mt-1.5 md:mt-2">
                 Kustomisasi identitas visual, banner promosi, dan profil toko Anda.
               </p>
             </div>
             
-            <div className="flex gap-4">
+            <div className="flex flex-wrap gap-2.5 md:gap-4 w-full md:w-auto">
               <button
                 onClick={handleReset}
-                className="px-6 py-3 border-4 border-slate-900 bg-white text-slate-900 font-black uppercase tracking-widest text-xs shadow-[6px_6px_0px_0px_#0f172a] hover:translate-x-[2px] hover:translate-y-[2px] hover:shadow-[4px_4px_0px_0px_#0f172a] active:translate-x-[4px] active:translate-y-[4px] active:shadow-none transition-all flex items-center gap-2"
+                className="flex-1 md:flex-none justify-center px-4 md:px-6 py-2.5 md:py-3 min-h-[44px] border-2 md:border-4 border-slate-900 bg-white text-slate-900 font-black uppercase tracking-widest text-xs shadow-[3px_3px_0px_0px_#0f172a] md:shadow-[6px_6px_0px_0px_#0f172a] hover:translate-x-[2px] hover:translate-y-[2px] hover:shadow-[4px_4px_0px_0px_#0f172a] active:translate-x-[4px] active:translate-y-[4px] active:shadow-none transition-all flex items-center gap-2"
               >
                 <RotateCcw className="w-4 h-4" /> Reset
               </button>
               <button
                 onClick={handleSave}
                 disabled={isSaving}
-                className={`px-8 py-3 border-4 border-slate-900 bg-indigo-600 text-white font-black uppercase tracking-widest text-xs shadow-[6px_6px_0px_0px_#0f172a] hover:translate-x-[2px] hover:translate-y-[2px] hover:shadow-[4px_4px_0px_0px_#0f172a] active:translate-x-[4px] active:translate-y-[4px] active:shadow-none transition-all flex items-center gap-2 ${isSaving ? "opacity-30 cursor-not-allowed shadow-none" : ""}`}
+                className={`flex-1 md:flex-none justify-center px-4 md:px-8 py-2.5 md:py-3 min-h-[44px] border-2 md:border-4 border-slate-900 bg-indigo-600 text-white font-black uppercase tracking-widest text-xs shadow-[3px_3px_0px_0px_#0f172a] md:shadow-[6px_6px_0px_0px_#0f172a] hover:translate-x-[2px] hover:translate-y-[2px] hover:shadow-[4px_4px_0px_0px_#0f172a] active:translate-x-[4px] active:translate-y-[4px] active:shadow-none transition-all flex items-center gap-2 ${isSaving ? "opacity-30 cursor-not-allowed shadow-none" : ""}`}
               >
                 {isSaving ? "Menyimpan..." : (
                   <>
@@ -144,9 +144,9 @@ export const BrandingTab: React.FC<BrandingTabProps> = ({ branding, banners }) =
           </div>
 
           {saveStatus !== "idle" && (
-            <div className={`mt-6 p-4 border-4 flex items-center gap-3 animate-bounce ${saveStatus === "success" ? "bg-emerald-50 border-emerald-900 text-emerald-900" : "bg-rose-50 border-rose-900 text-rose-900"}`}>
-              {saveStatus === "success" ? <CheckCircle2 className="w-6 h-6" /> : <Info className="w-6 h-6" />}
-              <span className="font-black uppercase tracking-widest text-xs">{message}</span>
+            <div className={`mt-4 md:mt-6 p-3.5 md:p-4 border-2 md:border-4 flex items-center gap-3 animate-bounce ${saveStatus === "success" ? "bg-emerald-50 border-emerald-900 text-emerald-900" : "bg-rose-50 border-rose-900 text-rose-900"}`}>
+              {saveStatus === "success" ? <CheckCircle2 className="w-5 h-5 shrink-0" /> : <Info className="w-5 h-5 shrink-0" />}
+              <span className="font-black uppercase tracking-wider text-xs">{message}</span>
             </div>
           )}
         </div>
@@ -154,7 +154,7 @@ export const BrandingTab: React.FC<BrandingTabProps> = ({ branding, banners }) =
         {/* Branding Form */}
         <div className="grid grid-cols-1 lg:grid-cols-2">
           {/* Logo & Identity Section */}
-          <div className="p-8 space-y-10 border-r-4 border-slate-900">
+          <div className="p-4 md:p-8 space-y-8 md:space-y-10 border-b-4 lg:border-b-0 lg:border-r-4 border-slate-900">
             <div className="space-y-6">
                <div className="flex items-center gap-2 text-indigo-600">
                  <ImageIcon className="w-6 h-6" />
@@ -189,12 +189,12 @@ export const BrandingTab: React.FC<BrandingTabProps> = ({ branding, banners }) =
                       className="hidden" 
                       accept="image/*" 
                     />
-                    {formData.logoUrl && (
+                     {formData.logoUrl && (
                       <button 
                         onClick={() => setFormData({ ...formData, logoUrl: "" })}
-                        className="text-[10px] font-black uppercase text-rose-600 hover:underline flex items-center gap-1"
+                        className="text-[10px] font-black uppercase text-rose-600 hover:underline flex items-center gap-1.5 py-2 min-h-[36px]"
                       >
-                        <Trash2 className="w-3 h-3" /> Hapus Logo & Pakai Teks
+                        <Trash2 className="w-3.5 h-3.5" /> Hapus Logo & Pakai Teks
                       </button>
                     )}
                  </div>
@@ -205,7 +205,7 @@ export const BrandingTab: React.FC<BrandingTabProps> = ({ branding, banners }) =
                       type="text"
                       value={formData.logoText}
                       onChange={(e) => setFormData({ ...formData, logoText: e.target.value })}
-                      className="w-full px-5 py-3 border-4 border-slate-900 bg-white font-black text-xl uppercase tracking-tighter shadow-[6px_6px_0px_0px_#0f172a] focus:outline-none focus:translate-x-[2px] focus:translate-y-[2px] focus:shadow-[4px_4px_0px_0px_#0f172a] transition-all"
+                      className="w-full px-4 md:px-5 py-3 border-2 md:border-4 border-slate-900 bg-white font-black text-lg md:text-xl uppercase tracking-tighter shadow-[3px_3px_0px_0px_#0f172a] md:shadow-[6px_6px_0px_0px_#0f172a] focus:outline-none focus:translate-x-[2px] focus:translate-y-[2px] focus:shadow-[4px_4px_0px_0px_#0f172a] transition-all"
                       placeholder="e.g. ZENDIIX"
                     />
                     <p className="text-[9px] font-bold text-slate-400 uppercase tracking-tight">Teks ini muncul jika gambar logo tidak diatur.</p>
@@ -346,7 +346,7 @@ export const BrandingTab: React.FC<BrandingTabProps> = ({ branding, banners }) =
                           newTexts[idx] = e.target.value;
                           setFormData({ ...formData, announcementTexts: newTexts });
                         }}
-                        className="w-full px-5 py-4 border-4 border-slate-900 bg-white font-bold text-sm tracking-wide shadow-[6px_6px_0px_0px_#0f172a] focus:outline-none focus:translate-x-[2px] focus:translate-y-[2px] focus:shadow-[4px_4px_0px_0px_#0f172a] transition-all"
+                        className="w-full px-4 md:px-5 py-3 md:py-4 border-2 md:border-4 border-slate-900 bg-white font-bold text-sm tracking-wide shadow-[3px_3px_0px_0px_#0f172a] md:shadow-[6px_6px_0px_0px_#0f172a] focus:outline-none focus:translate-x-[2px] focus:translate-y-[2px] focus:shadow-[4px_4px_0px_0px_#0f172a] transition-all"
                         placeholder="e.g. FLASH SALE! DISKON HINGGA 50% UNTUK SEMUA PRODUK"
                       />
                    </div>
@@ -354,7 +354,7 @@ export const BrandingTab: React.FC<BrandingTabProps> = ({ branding, banners }) =
 
                  <button 
                   onClick={() => setFormData({ ...formData, announcementTexts: [...formData.announcementTexts, ""] })}
-                  className="w-full py-4 border-4 border-dashed border-slate-400 text-slate-400 hover:border-indigo-600 hover:text-indigo-600 font-black uppercase tracking-widest text-[10px] transition-all"
+                  className="w-full py-3.5 md:py-4 min-h-[44px] border-2 md:border-4 border-dashed border-slate-400 text-slate-500 hover:border-indigo-600 hover:text-indigo-600 font-black uppercase tracking-widest text-[10px] transition-all"
                  >
                    + Tambah Slide Pengumuman
                  </button>
@@ -365,28 +365,28 @@ export const BrandingTab: React.FC<BrandingTabProps> = ({ branding, banners }) =
       </div>
 
       {/* BANNER PROMOTION SECTION */}
-      <div className="mt-16 bg-white border-4 border-slate-900 shadow-[12px_12px_0px_0px_#0f172a] overflow-hidden">
-        <div className="p-8 border-b-4 border-slate-900 flex items-center justify-between bg-slate-50">
-          <h2 className="text-2xl font-black text-slate-900 flex items-center gap-2 uppercase tracking-widest leading-none">
-            <UploadCloud className="w-8 h-8 border-2 border-slate-900 bg-indigo-100 p-1 shadow-[3px_3px_0px_0px_#0f172a]" />
+      <div className="mt-8 md:mt-16 bg-white border-2 md:border-4 border-slate-900 shadow-[4px_4px_0px_0px_#0f172a] md:shadow-[12px_12px_0px_0px_#0f172a] overflow-hidden">
+        <div className="p-4 md:p-8 border-b-2 md:border-b-4 border-slate-900 flex items-center justify-between bg-slate-50">
+          <h2 className="text-lg md:text-2xl font-black text-slate-900 flex items-center gap-2 uppercase tracking-wider md:tracking-widest leading-tight">
+            <UploadCloud className="w-7 h-7 md:w-8 md:h-8 border-2 border-slate-900 bg-indigo-100 p-1 shadow-[2px_2px_0px_0px_#0f172a] shrink-0" />
             Manajemen Banner Promosi (Sliding)
           </h2>
         </div>
 
-        <div className="p-8 space-y-12">
+        <div className="p-4 md:p-8 space-y-8 md:space-y-12">
           {/* Banner Upload Manager Integrated */}
           <BannerUploadSection />
 
           {/* List of active banners */}
-          <div className="border-t-2 border-slate-100 pt-10">
-            <h3 className="text-xl font-black text-slate-900 mb-6 uppercase tracking-tight flex items-center gap-2">
+          <div className="border-t-2 border-slate-100 pt-8 md:pt-10">
+            <h3 className="text-lg md:text-xl font-black text-slate-900 mb-4 md:mb-6 uppercase tracking-tight flex items-center gap-2">
               <Sparkles className="w-5 h-5 text-indigo-600" />
               Banner Aktif Saat Ini ({banners.length})
             </h3>
 
             {banners.length === 0 ? (
-              <div className="p-12 border-4 border-dashed border-slate-300 bg-slate-50 text-center flex flex-col items-center justify-center">
-                <UploadCloud className="w-12 h-12 text-slate-300 mb-4" />
+              <div className="p-8 md:p-12 border-2 md:border-4 border-dashed border-slate-300 bg-slate-50 text-center flex flex-col items-center justify-center">
+                <UploadCloud className="w-10 h-10 md:w-12 md:h-12 text-slate-300 mb-3 md:mb-4" />
                 <p className="text-sm font-black text-slate-500 uppercase tracking-widest">
                   Belum Ada Banner Kustom
                 </p>
@@ -395,11 +395,11 @@ export const BrandingTab: React.FC<BrandingTabProps> = ({ branding, banners }) =
                 </p>
               </div>
             ) : (
-              <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-5 gap-6">
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3 md:gap-6">
                 {banners.map((item, idx) => (
                   <div 
                     key={item.id || idx} 
-                    className="bg-white border-4 border-slate-900 shadow-[6px_6px_0px_0px_#0f172a] overflow-hidden flex flex-col group"
+                    className="bg-white border-2 md:border-4 border-slate-900 shadow-[3px_3px_0px_0px_#0f172a] md:shadow-[6px_6px_0px_0px_#0f172a] overflow-hidden flex flex-col group"
                   >
                     <div className="relative aspect-[4/5] bg-slate-100 border-b-2 border-slate-900 overflow-hidden">
                       <img 
@@ -414,7 +414,8 @@ export const BrandingTab: React.FC<BrandingTabProps> = ({ branding, banners }) =
                             await deleteBanner(item.id!);
                           }
                         }}
-                        className="absolute top-2 right-2 p-1.5 bg-rose-600 text-white rounded border-2 border-slate-900 opacity-0 group-hover:opacity-100 transition-all hover:bg-rose-700"
+                        aria-label={`Hapus Banner ${idx + 1}`}
+                        className="absolute top-2 right-2 min-w-[38px] min-h-[38px] flex items-center justify-center bg-rose-600 text-white rounded border-2 border-slate-900 opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-all hover:bg-rose-700 shadow-sm"
                       >
                         <Trash2 className="w-4 h-4" />
                       </button>
@@ -469,23 +470,23 @@ const BannerUploadSection = () => {
   };
 
   return (
-    <div className="bg-slate-50 border-4 border-slate-900 p-8 shadow-[8px_8px_0px_0px_#0f172a]">
-       <div className="grid grid-cols-1 md:grid-cols-2 gap-10">
-         <div className="space-y-6">
-            <h4 className="text-lg font-black uppercase tracking-tight flex items-center gap-2">
+    <div className="bg-slate-50 border-2 md:border-4 border-slate-900 p-4 md:p-8 shadow-[4px_4px_0px_0px_#0f172a] md:shadow-[8px_8px_0px_0px_#0f172a]">
+       <div className="grid grid-cols-1 md:grid-cols-2 gap-6 md:gap-10">
+         <div className="space-y-4 md:space-y-6">
+            <h4 className="text-base md:text-lg font-black uppercase tracking-tight flex items-center gap-2">
                <UploadCloud className="w-5 h-5 text-indigo-600" />
                Upload Banner Baru
             </h4>
             
             <div 
-               className="aspect-[4/5] border-4 border-dashed border-slate-300 bg-white relative flex flex-col items-center justify-center cursor-pointer hover:border-indigo-600 transition-all overflow-hidden"
+               className="aspect-[4/5] border-2 md:border-4 border-dashed border-slate-300 bg-white relative flex flex-col items-center justify-center cursor-pointer hover:border-indigo-600 transition-all overflow-hidden"
                onClick={() => fileInputRef.current?.click()}
             >
                {previewUrl ? (
                  <img src={previewUrl} alt="Preview" className="w-full h-full object-cover" />
                ) : (
                  <div className="text-center p-6">
-                    <UploadCloud className="w-12 h-12 text-slate-300 mx-auto mb-4" />
+                    <UploadCloud className="w-10 h-10 md:w-12 md:h-12 text-slate-300 mx-auto mb-3 md:mb-4" />
                     <p className="text-xs font-black uppercase text-slate-400 tracking-widest">Pilih Gambar (Ratio 4:5)</p>
                  </div>
                )}
@@ -493,7 +494,7 @@ const BannerUploadSection = () => {
             <input type="file" ref={fileInputRef} onChange={handleFileChange} className="hidden" accept="image/*" />
          </div>
 
-         <div className="space-y-8 flex flex-col justify-center">
+         <div className="space-y-5 md:space-y-8 flex flex-col justify-center">
             <div className="space-y-4">
               <div className="space-y-2">
                 <label className="block text-xs font-black uppercase tracking-widest text-slate-500">Target Link (URL - Opsional)</label>
@@ -503,7 +504,7 @@ const BannerUploadSection = () => {
                      type="text"
                      value={linkUrl}
                      onChange={(e) => setLinkUrl(e.target.value)}
-                     className="w-full pl-11 pr-4 py-4 border-4 border-slate-900 font-bold text-xs shadow-[4px_4px_0px_0px_#0f172a] focus:outline-none"
+                     className="w-full pl-11 pr-4 py-3 md:py-4 border-2 md:border-4 border-slate-900 font-bold text-xs shadow-[3px_3px_0px_0px_#0f172a] md:shadow-[4px_4px_0px_0px_#0f172a] focus:outline-none"
                      placeholder="https://iklan.com"
                    />
                 </div>
@@ -513,12 +514,12 @@ const BannerUploadSection = () => {
             <button
                onClick={handleSubmit}
                disabled={!imageUrl || isUploading}
-               className={`w-full py-5 bg-indigo-600 border-4 border-slate-900 text-white font-black uppercase tracking-widest shadow-[6px_6px_0px_0px_#0f172a] active:translate-x-[2px] active:translate-y-[2px] active:shadow-none transition-all ${(!imageUrl || isUploading) ? "opacity-50 grayscale cursor-not-allowed" : ""}`}
+               className={`w-full py-4 md:py-5 min-h-[48px] bg-indigo-600 border-2 md:border-4 border-slate-900 text-white font-black uppercase tracking-widest text-xs shadow-[4px_4px_0px_0px_#0f172a] md:shadow-[6px_6px_0px_0px_#0f172a] active:translate-x-[2px] active:translate-y-[2px] active:shadow-none transition-all ${(!imageUrl || isUploading) ? "opacity-50 grayscale cursor-not-allowed" : ""}`}
             >
                {isUploading ? "SEDANG MENGUPLOAD..." : "TAMBAHKAN KE SLIDE"}
             </button>
 
-            <div className="p-4 bg-amber-50 border-4 border-amber-900">
+            <div className="p-3.5 md:p-4 bg-amber-50 border-2 md:border-4 border-amber-900">
                <p className="text-[10px] font-bold text-amber-900 leading-relaxed uppercase tracking-wider">
                   ⚠️ Gunakan gambar dengan rasio 4:5 (Portrait) agar pas dengan tampilan mobile storefront.
                </p>

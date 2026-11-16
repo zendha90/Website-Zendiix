@@ -41,7 +41,8 @@ import {
   ChevronDown,
   ChevronUp,
   CheckCircle2,
-  Percent
+  Percent,
+  Tag
 } from "lucide-react";
 import {
   subscribeToProducts,
@@ -90,6 +91,8 @@ import {
   deleteBanner,
   BrandingSettings,
   subscribeToBranding,
+  fetchDsHppCatalog,
+  saveDsHppCatalog,
 } from "./services";
 import Papa from "papaparse";
 import { Storefront } from "./storefront/Storefront";
@@ -142,6 +145,14 @@ import { ExportDSModal } from "./components/modals/ExportDSModal";
 import { ExportStockModal } from "./components/modals/ExportStockModal";
 import { SupplierExportModal } from "./components/modals/SupplierExportModal";
 import { ProgressModals } from "./components/modals/ProgressModals";
+import { DsHppModal } from "./components/modals/DsHppModal";
+import {
+  DsHppItem,
+  DsHppAnalysisResult,
+  DEFAULT_DS_HPP_CATALOG,
+  analyzeDsHpp,
+  computeRecommendedInputHpp,
+} from "./utils/dsHppCatalog";
 
 
 function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadingProducts = false, dbError = null }: { sharedProducts: Product[]; sharedBanners: StorefrontBanner[]; sharedBranding: BrandingSettings; sharedLoadingProducts?: boolean; dbError?: { message: string; suggestedIp?: string } | null }) {
@@ -2260,6 +2271,14 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
   };
 
   // Dropship Sales states and handlers
+  interface ManualHppDetectedItem {
+    id: string;
+    catalogId?: string;
+    namaProduk: string;
+    qty: number;
+    hargaBeli: number;
+  }
+
   interface DraftSaleDS {
     id: string;
     kodeSupplier: string;
@@ -2275,6 +2294,7 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
     totalPenjualan: number;
     ongkosKirim: number;
     laba: number;
+    manualHppItems?: ManualHppDetectedItem[];
   }
 
   const [draftSalesDS, setDraftSalesDS] = useState<DraftSaleDS[]>(() => {
@@ -2298,6 +2318,92 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
 
   const [historyDS, setHistoryDS] = useState<DraftSaleDS[][]>([]);
   const [pasteInputText, setPasteInputText] = useState("");
+  const [editingDetectionDraftId, setEditingDetectionDraftId] = useState<string | null>(null);
+  const [editingDetectionItems, setEditingDetectionItems] = useState<ManualHppDetectedItem[]>([]);
+
+  // Daftar Referensi HPP DS (berdasarkan Nama Produk & Harga Beli dari CSV, bisa diupdate)
+  const [dsHppCatalog, setDsHppCatalog] = useState<DsHppItem[]>(() => {
+    try {
+      const saved = localStorage.getItem("dsHppCatalog");
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      }
+    } catch {}
+    return DEFAULT_DS_HPP_CATALOG;
+  });
+  const [isDsHppModalOpen, setIsDsHppModalOpen] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    fetchDsHppCatalog().then((serverCatalog) => {
+      if (!active) return;
+      if (serverCatalog && serverCatalog.length > 0) {
+        setDsHppCatalog(serverCatalog);
+        try {
+          localStorage.setItem("dsHppCatalog", JSON.stringify(serverCatalog));
+        } catch {}
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleSaveDsHppCatalog = async (
+    updatedItems: DsHppItem[],
+    reapplyToDrafts: boolean
+  ) => {
+    setDsHppCatalog(updatedItems);
+    try {
+      localStorage.setItem("dsHppCatalog", JSON.stringify(updatedItems));
+    } catch {}
+    await saveDsHppCatalog(updatedItems);
+
+    if (reapplyToDrafts) {
+      setDraftSalesDS((prev) =>
+        prev.map((d) => {
+          const q = Number(d.qty) || 1;
+          const tp = Number(d.totalPenjualan) || 0;
+          const ok = Number(d.ongkosKirim) || 0;
+
+          if (d.manualHppItems && d.manualHppItems.length > 0) {
+            const refreshedItems = d.manualHppItems.map((it) => {
+              if (!it.catalogId) return it;
+              const found = updatedItems.find((c) => c.id === it.catalogId);
+              return found ? { ...it, namaProduk: found.namaProduk, hargaBeli: found.hargaBeli } : it;
+            });
+            const totalManual = refreshedItems.reduce(
+              (sum, it) => sum + Math.round((Number(it.hargaBeli) || 0) * (Number(it.qty) || 1)),
+              0
+            );
+            const rawPerQty = q === 1 ? totalManual : totalManual / q;
+            const newHpp = Number.isInteger(rawPerQty) ? rawPerQty : Number(rawPerQty.toFixed(2));
+            return {
+              ...d,
+              manualHppItems: refreshedItems,
+              hpp: newHpp,
+              laba: tp > 0 ? tp - Math.round(newHpp * q) - ok : d.laba,
+            };
+          }
+
+          const analysis = analyzeDsHpp(d.namaProduk, updatedItems);
+          if (!analysis) return d;
+          const newHpp = computeRecommendedInputHpp(analysis, q);
+          return {
+            ...d,
+            hpp: newHpp,
+            laba: tp > 0 ? tp - Math.round(newHpp * q) - ok : d.laba,
+          };
+        })
+      );
+    }
+  };
+
+  const sortedDsHppCatalog = useMemo(
+    () => [...dsHppCatalog].sort((a, b) => a.namaProduk.localeCompare(b.namaProduk, "id")),
+    [dsHppCatalog]
+  );
 
   const handleManualParseDS = (text: string) => {
     if (!text.trim()) return;
@@ -2336,13 +2442,22 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
 
     rowsToProcess.forEach((cols, idx) => {
       if (cols.length >= 2) {
-        const qtyVal = parseIndoNumber(cols[7]) || 1;
-        const hppVal = parseIndoNumber(cols[8]) || 0;
+        const parsedColQty = parseIndoNumber(cols[7]) || 0;
+        let hppVal = parseIndoNumber(cols[8]) || 0;
         const totalPenjualanVal = parseIndoNumber(cols[9]) || 0;
+        const okVal = parseIndoNumber(cols[10]) || 0;
         let labaVal = parseIndoNumber(cols[11]) || 0;
+
+        const smartAnalysis = cols[6] ? analyzeDsHpp(cols[6], dsHppCatalog) : null;
+        const qtyVal = parsedColQty > 0 ? parsedColQty : (smartAnalysis?.totalQty || 1);
+
+        // Smart auto-detect HPP jika kolom HPP kosong/0 berdasarkan Nama Produk & Harga Beli (mendukung >1 produk)
+        if (hppVal === 0 && smartAnalysis) {
+          hppVal = computeRecommendedInputHpp(smartAnalysis, qtyVal);
+        }
         
         if (labaVal === 0 && totalPenjualanVal > 0) {
-          labaVal = totalPenjualanVal - (hppVal * qtyVal);
+          labaVal = totalPenjualanVal - Math.round(hppVal * qtyVal) - okVal;
         }
 
         let matchedSupplier = "";
@@ -2465,13 +2580,22 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
     rowsToProcess.forEach((cols, idx) => {
       if (cols.length >= 2) {
         // Shifted indices: cols[0] is Tgl Order, cols[1] is Channel, etc.
-        const qtyVal = parseIndoNumber(cols[7]) || 1;
-        const hppVal = parseIndoNumber(cols[8]) || 0;
+        const parsedColQty = parseIndoNumber(cols[7]) || 0;
+        let hppVal = parseIndoNumber(cols[8]) || 0;
         const totalPenjualanVal = parseIndoNumber(cols[9]) || 0;
+        const okVal = parseIndoNumber(cols[10]) || 0;
         let labaVal = parseIndoNumber(cols[11]) || 0;
+
+        const smartAnalysis = cols[6] ? analyzeDsHpp(cols[6], dsHppCatalog) : null;
+        const qtyVal = parsedColQty > 0 ? parsedColQty : (smartAnalysis?.totalQty || 1);
+
+        // Smart auto-detect HPP jika kolom HPP kosong/0 berdasarkan Nama Produk & Harga Beli (mendukung >1 produk)
+        if (hppVal === 0 && smartAnalysis) {
+          hppVal = computeRecommendedInputHpp(smartAnalysis, qtyVal);
+        }
         
         if (labaVal === 0 && totalPenjualanVal > 0) {
-          labaVal = totalPenjualanVal - (hppVal * qtyVal);
+          labaVal = totalPenjualanVal - Math.round(hppVal * qtyVal) - okVal;
         }
 
         // Auto-detect supplier code
@@ -2551,16 +2675,165 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
       prev.map((d) => {
         if (d.id !== id) return d;
         const updated = { ...d, [field]: value };
-        if (field === "qty" || field === "hpp" || field === "totalPenjualan" || field === "ongkosKirim") {
-          const q = Number(updated.qty) || 0;
+
+        // Deteksi pintar HPP saat Nama Produk diubah/diketik (mendukung >1 produk, abaikan jika user sudah edit manual)
+        if (field === "namaProduk" && (!d.manualHppItems || d.manualHppItems.length === 0)) {
+          const analysis = analyzeDsHpp(String(value || ""), dsHppCatalog);
+          if (analysis) {
+            const q = Number(updated.qty) || 1;
+            updated.hpp = computeRecommendedInputHpp(analysis, q);
+          }
+        }
+
+        // Jika user mengubah Qty pada paket multi-produk / explicit-qty / hasil edit manual yang HPP-nya sedang mengikuti Total HPP,
+        // sesuaikan HPP per-Qty agar Total HPP (HPP * Qty) tidak terkalikan ganda
+        if (field === "qty") {
+          const oldQ = Number(d.qty) || 1;
+          const oldTotalHpp = Math.round((Number(d.hpp) || 0) * oldQ);
+          const newQ = Number(value) || 1;
+
+          if (d.manualHppItems && d.manualHppItems.length > 0) {
+            const manualTotal = d.manualHppItems.reduce(
+              (sum, it) => sum + Math.round((Number(it.hargaBeli) || 0) * (Number(it.qty) || 1)),
+              0
+            );
+            if (Math.abs(oldTotalHpp - manualTotal) <= 2) {
+              const rawPerQty = newQ <= 1 ? manualTotal : manualTotal / newQ;
+              updated.hpp = Number.isInteger(rawPerQty) ? rawPerQty : Number(rawPerQty.toFixed(2));
+            }
+          } else if (d.namaProduk) {
+            const analysis = analyzeDsHpp(d.namaProduk, dsHppCatalog);
+            if (analysis && (analysis.hasMultipleItems || analysis.hasExplicitQty)) {
+              if (Math.abs(oldTotalHpp - analysis.totalHpp) <= 2) {
+                updated.hpp = computeRecommendedInputHpp(analysis, newQ);
+              }
+            }
+          }
+        }
+
+        if (
+          field === "namaProduk" ||
+          field === "qty" ||
+          field === "hpp" ||
+          field === "totalPenjualan" ||
+          field === "ongkosKirim"
+        ) {
+          const q = Number(updated.qty) || 1;
           const h = Number(updated.hpp) || 0;
           const tp = Number(updated.totalPenjualan) || 0;
           const ok = Number(updated.ongkosKirim) || 0;
-          updated.laba = tp - (h * q) - ok;
+          updated.laba = tp > 0 ? tp - Math.round(h * q) - ok : 0;
         }
         return updated;
       }),
     );
+  };
+
+  const handleOpenDetectionEditor = (
+    draft: DraftSaleDS,
+    autoAnalysis: DsHppAnalysisResult | null,
+    qtyNum: number
+  ) => {
+    if (editingDetectionDraftId === draft.id) {
+      setEditingDetectionDraftId(null);
+      return;
+    }
+
+    if (draft.manualHppItems && draft.manualHppItems.length > 0) {
+      setEditingDetectionItems(draft.manualHppItems.map((it) => ({ ...it })));
+    } else if (autoAnalysis && autoAnalysis.groupedItems.length > 0) {
+      setEditingDetectionItems(
+        autoAnalysis.groupedItems.map((g, i) => ({
+          id: `det-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
+          catalogId: g.item.id,
+          namaProduk: g.item.namaProduk,
+          qty:
+            !autoAnalysis.hasMultipleItems && !autoAnalysis.hasExplicitQty && qtyNum > 1
+              ? qtyNum
+              : g.qty,
+          hargaBeli: g.item.hargaBeli,
+        }))
+      );
+    } else {
+      setEditingDetectionItems([
+        {
+          id: `det-${Date.now()}-0-${Math.random().toString(36).slice(2, 6)}`,
+          catalogId: "",
+          namaProduk: draft.namaProduk.trim().split(/\r?\n/)[0]?.slice(0, 60) || "",
+          qty: qtyNum > 0 ? qtyNum : 1,
+          hargaBeli: Number(draft.hpp) || 0,
+        },
+      ]);
+    }
+    setEditingDetectionDraftId(draft.id);
+  };
+
+  const handleApplyDetectionItems = (draftId: string) => {
+    const validItems = editingDetectionItems
+      .map((it) => ({
+        ...it,
+        namaProduk: it.namaProduk.trim(),
+        qty: Math.max(1, Number(it.qty) || 1),
+        hargaBeli: Math.max(0, Number(it.hargaBeli) || 0),
+      }))
+      .filter((it) => it.namaProduk !== "" || it.hargaBeli > 0);
+
+    pushToHistoryDS(draftSalesDS);
+    setDraftSalesDS((prev) =>
+      prev.map((d) => {
+        if (d.id !== draftId) return d;
+        const q = Number(d.qty) || 1;
+        const tp = Number(d.totalPenjualan) || 0;
+        const ok = Number(d.ongkosKirim) || 0;
+
+        if (validItems.length === 0) {
+          const analysis = analyzeDsHpp(d.namaProduk, dsHppCatalog);
+          const newHpp = analysis ? computeRecommendedInputHpp(analysis, q) : 0;
+          return {
+            ...d,
+            manualHppItems: undefined,
+            hpp: newHpp,
+            laba: tp > 0 ? tp - Math.round(newHpp * q) - ok : 0,
+          };
+        }
+
+        const totalManualHpp = validItems.reduce(
+          (sum, it) => sum + Math.round(it.hargaBeli * it.qty),
+          0
+        );
+        const rawPerQty = q <= 1 ? totalManualHpp : totalManualHpp / q;
+        const newHpp = Number.isInteger(rawPerQty) ? rawPerQty : Number(rawPerQty.toFixed(2));
+
+        return {
+          ...d,
+          manualHppItems: validItems,
+          hpp: newHpp,
+          laba: tp > 0 ? tp - Math.round(newHpp * q) - ok : 0,
+        };
+      })
+    );
+    setEditingDetectionDraftId(null);
+  };
+
+  const handleResetDetectionToAuto = (draftId: string) => {
+    pushToHistoryDS(draftSalesDS);
+    setDraftSalesDS((prev) =>
+      prev.map((d) => {
+        if (d.id !== draftId) return d;
+        const q = Number(d.qty) || 1;
+        const tp = Number(d.totalPenjualan) || 0;
+        const ok = Number(d.ongkosKirim) || 0;
+        const analysis = analyzeDsHpp(d.namaProduk, dsHppCatalog);
+        const newHpp = analysis ? computeRecommendedInputHpp(analysis, q) : d.hpp;
+        return {
+          ...d,
+          manualHppItems: undefined,
+          hpp: newHpp,
+          laba: tp > 0 ? tp - Math.round(newHpp * q) - ok : 0,
+        };
+      })
+    );
+    setEditingDetectionDraftId(null);
   };
 
   const handleAddRowDS = () => {
@@ -2610,11 +2883,15 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
       },
     ]);
     setShowResetConfirmDS(false);
+    setEditingDetectionDraftId(null);
   };
 
   const handleRemoveDraftRowDS = (id: string) => {
     pushToHistoryDS(draftSalesDS);
     setDraftSalesDS((prev) => prev.filter((d) => d.id !== id));
+    if (editingDetectionDraftId === id) {
+      setEditingDetectionDraftId(null);
+    }
   };
 
   const handleSaveDraftSalesDS = async () => {
@@ -2642,21 +2919,28 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
     setSavingProgress({ current: 0, total: 1, title: "Menyimpan Penjualan Dropship (DS)" });
 
     try {
-      const payloads = validDrafts.map((draft) => ({
-        kodeSupplier: draft.kodeSupplier,
-        tanggalOrder: normalizeOrderDate(draft.tanggalOrder || new Date()),
-        channel: draft.channel,
-        noPesanan: draft.noPesanan,
-        noResi: draft.noResi,
-        namaPelanggan: draft.namaPelanggan,
-        alamatPelanggan: draft.alamatPelanggan,
-        namaProduk: draft.namaProduk,
-        qty: Number(draft.qty) || 1,
-        hpp: Number(draft.hpp) || 0,
-        totalPenjualan: Number(draft.totalPenjualan) || 0,
-        ongkosKirim: Number(draft.ongkosKirim) || 0,
-        laba: Number(draft.laba) || 0,
-      }));
+      const payloads = validDrafts.map((draft) => {
+        const q = Number(draft.qty) || 1;
+        const h = Number(draft.hpp) || 0;
+        const tp = Number(draft.totalPenjualan) || 0;
+        const ok = Number(draft.ongkosKirim) || 0;
+        const computedLaba = tp > 0 ? tp - Math.round(h * q) - ok : Number(draft.laba) || 0;
+        return {
+          kodeSupplier: draft.kodeSupplier,
+          tanggalOrder: normalizeOrderDate(draft.tanggalOrder || new Date()),
+          channel: draft.channel,
+          noPesanan: draft.noPesanan,
+          noResi: draft.noResi,
+          namaPelanggan: draft.namaPelanggan,
+          alamatPelanggan: draft.alamatPelanggan,
+          namaProduk: draft.namaProduk,
+          qty: q,
+          hpp: h,
+          totalPenjualan: tp,
+          ongkosKirim: ok,
+          laba: computedLaba,
+        };
+      });
 
       setSavingProgress({ current: 1, total: 1, title: "Menyimpan Penjualan Dropship (DS)" });
       await processSalesDSBulk(payloads);
@@ -3014,7 +3298,7 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
       const hppVal = Number(s.hpp) || 0;
       const totalPenjualanVal = Number(s.totalPenjualan) || 0;
       const okVal = Number(s.ongkosKirim) || 0;
-      const labaVal = totalPenjualanVal - (hppVal * qtyVal) - okVal;
+      const labaVal = totalPenjualanVal - Math.round(hppVal * qtyVal) - okVal;
       return {
         ...s,
         laba: labaVal,
@@ -4319,8 +4603,8 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
 
   if (!isAuthenticated) {
     return (
-      <div className="h-screen w-full flex items-center justify-center bg-[#F3F4F6]">
-        <div className="bg-white p-8 rounded-2xl shadow-sm text-center max-w-sm w-full mx-4">
+      <div className="min-h-[100dvh] w-full flex items-center justify-center bg-[#F3F4F6] p-4">
+        <div className="bg-white p-6 sm:p-8 rounded-2xl shadow-sm text-center max-w-sm w-full">
           <div className="w-16 h-16 bg-indigo-600 rounded-2xl flex items-center justify-center text-white font-bold text-2xl mx-auto mb-6">
             <Lock className="w-8 h-8" />
           </div>
@@ -4361,7 +4645,7 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
   }
 
   return (
-    <div className="flex h-screen w-full bg-[#F3F4F6] font-sans text-slate-800 overflow-hidden relative">
+    <div className="flex h-[100dvh] w-full bg-[#F3F4F6] font-sans text-slate-800 overflow-hidden relative">
       {/* Dark overlay for mobile sidebar */}
       {isMobileSidebarOpen && (
         <div 
@@ -4372,11 +4656,11 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
 
       {/* Sidebar */}
       <aside className={`
-        fixed inset-y-0 left-0 w-64 bg-white border-r-2 border-slate-900 flex flex-col pt-0 z-50 transition-transform duration-300 transform 
+        fixed inset-y-0 left-0 w-72 max-w-[85vw] md:w-64 bg-white border-r-2 border-slate-900 flex flex-col pt-0 z-50 transition-transform duration-300 transform 
         ${isMobileSidebarOpen ? "translate-x-0 animate-fade-in" : "-translate-x-full"} 
         md:relative md:translate-x-0 md:flex md:z-10 h-full
       `}>
-        <div className="p-6 border-b-2 border-slate-900 bg-slate-50 flex items-center justify-between">
+        <div className="p-4 md:p-6 border-b-2 border-slate-900 bg-slate-50 flex items-center justify-between">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 bg-indigo-600 border-2 border-slate-900 flex items-center justify-center text-white font-black text-xl shadow-[3px_3px_0px_0px_#0f172a]">
               Z
@@ -4389,10 +4673,10 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
           <button
             type="button"
             onClick={() => setIsMobileSidebarOpen(false)}
-            className="p-1.5 border-2 border-slate-900 bg-rose-50 hover:bg-rose-100 text-slate-950 md:hidden flex items-center justify-center shadow-[2px_2px_0px_0px_#0f172a] transition-all active:translate-x-[1px] active:translate-y-[1px] active:shadow-[1px_1px_0px_0px_#0f172a]"
-            aria-label="Close sidebar"
+            className="min-w-[44px] min-h-[44px] p-2 border-2 border-slate-900 bg-rose-50 hover:bg-rose-100 text-slate-950 md:hidden flex items-center justify-center shadow-[2px_2px_0px_0px_#0f172a] transition-all active:translate-x-[1px] active:translate-y-[1px] active:shadow-[1px_1px_0px_0px_#0f172a] cursor-pointer"
+            aria-label="Tutup menu sidebar"
           >
-            <X className="w-4 h-4" />
+            <X className="w-5 h-5" />
           </button>
         </div>
         <nav className="flex-1 overflow-y-auto scrollbar-none px-4 py-2 space-y-4">
@@ -4421,7 +4705,7 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
             
             <button
               onClick={() => { setActiveTab("form"); setIsMobileSidebarOpen(false); }}
-              className={`w-full flex items-center gap-3 px-4 py-2.5 border-2 transition-all ${activeTab === "form" ? "bg-indigo-600 text-white border-slate-900 shadow-[3px_3px_0px_0px_#0f172a] -translate-x-[1px] -translate-y-[1px]" : "text-slate-600 hover:bg-slate-50 border-transparent hover:border-slate-200"}`}
+              className={`w-full flex items-center gap-3 px-4 py-3 md:py-2.5 min-h-[44px] border-2 transition-all ${activeTab === "form" ? "bg-indigo-600 text-white border-slate-900 shadow-[3px_3px_0px_0px_#0f172a] -translate-x-[1px] -translate-y-[1px]" : "text-slate-600 hover:bg-slate-50 border-transparent hover:border-slate-200"}`}
             >
               <LayoutDashboard className="w-4 h-4" />
               <span className="text-xs font-extrabold uppercase tracking-wide text-left">
@@ -4431,7 +4715,7 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
 
             <button
               onClick={() => { setActiveTab("input_penjualan_ds"); setIsMobileSidebarOpen(false); }}
-              className={`w-full flex items-center gap-3 px-4 py-2.5 border-2 transition-all ${activeTab === "input_penjualan_ds" ? "bg-indigo-600 text-white border-slate-900 shadow-[3px_3px_0px_0px_#0f172a] -translate-x-[1px] -translate-y-[1px]" : "text-slate-600 hover:bg-slate-50 border-transparent hover:border-slate-200"}`}
+              className={`w-full flex items-center gap-3 px-4 py-3 md:py-2.5 min-h-[44px] border-2 transition-all ${activeTab === "input_penjualan_ds" ? "bg-indigo-600 text-white border-slate-900 shadow-[3px_3px_0px_0px_#0f172a] -translate-x-[1px] -translate-y-[1px]" : "text-slate-600 hover:bg-slate-50 border-transparent hover:border-slate-200"}`}
             >
               <ShoppingBag className="w-4 h-4" />
               <span className="text-xs font-extrabold uppercase tracking-wide text-left">
@@ -4441,7 +4725,7 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
 
             <button
               onClick={() => { setActiveTab("database_penjualan"); setIsMobileSidebarOpen(false); }}
-              className={`w-full flex items-center gap-3 px-4 py-2.5 border-2 transition-all ${activeTab === "database_penjualan" ? "bg-indigo-600 text-white border-slate-900 shadow-[3px_3px_0px_0px_#0f172a] -translate-x-[1px] -translate-y-[1px]" : "text-slate-600 hover:bg-slate-50 border-transparent hover:border-slate-200"}`}
+              className={`w-full flex items-center gap-3 px-4 py-3 md:py-2.5 min-h-[44px] border-2 transition-all ${activeTab === "database_penjualan" ? "bg-indigo-600 text-white border-slate-900 shadow-[3px_3px_0px_0px_#0f172a] -translate-x-[1px] -translate-y-[1px]" : "text-slate-600 hover:bg-slate-50 border-transparent hover:border-slate-200"}`}
             >
               <FileText className="w-4 h-4" />
               <span className="text-xs font-extrabold uppercase tracking-wide text-left">
@@ -4451,7 +4735,7 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
 
             <button
               onClick={() => { setActiveTab("penjualan_mingguan"); setIsMobileSidebarOpen(false); }}
-              className={`w-full flex items-center gap-3 px-4 py-2.5 border-2 transition-all ${activeTab === "penjualan_mingguan" ? "bg-indigo-600 text-white border-slate-900 shadow-[3px_3px_0px_0px_#0f172a] -translate-x-[1px] -translate-y-[1px]" : "text-slate-600 hover:bg-slate-50 border-transparent hover:border-slate-200"}`}
+              className={`w-full flex items-center gap-3 px-4 py-3 md:py-2.5 min-h-[44px] border-2 transition-all ${activeTab === "penjualan_mingguan" ? "bg-indigo-600 text-white border-slate-900 shadow-[3px_3px_0px_0px_#0f172a] -translate-x-[1px] -translate-y-[1px]" : "text-slate-600 hover:bg-slate-50 border-transparent hover:border-slate-200"}`}
             >
               <TrendingUp className="w-4 h-4" />
               <span className="text-xs font-extrabold uppercase tracking-wide text-left">
@@ -4470,7 +4754,7 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
 
             <button
               onClick={() => { setActiveTab("stok_barang"); setIsMobileSidebarOpen(false); }}
-              className={`w-full flex items-center gap-3 px-4 py-2.5 border-2 transition-all ${activeTab === "stok_barang" ? "bg-indigo-600 text-white border-slate-900 shadow-[3px_3px_0px_0px_#0f172a] -translate-x-[1px] -translate-y-[1px]" : "text-slate-600 hover:bg-slate-50 border-transparent hover:border-slate-200"}`}
+              className={`w-full flex items-center gap-3 px-4 py-3 md:py-2.5 min-h-[44px] border-2 transition-all ${activeTab === "stok_barang" ? "bg-indigo-600 text-white border-slate-900 shadow-[3px_3px_0px_0px_#0f172a] -translate-x-[1px] -translate-y-[1px]" : "text-slate-600 hover:bg-slate-50 border-transparent hover:border-slate-200"}`}
             >
               <Package className="w-4 h-4" />
               <span className="text-xs font-extrabold uppercase tracking-wide text-left">
@@ -4480,7 +4764,7 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
 
             <button
               onClick={() => { setActiveTab("katalog"); setIsMobileSidebarOpen(false); }}
-              className={`w-full flex items-center gap-3 px-4 py-2.5 border-2 transition-all ${activeTab === "katalog" ? "bg-indigo-600 text-white border-slate-900 shadow-[3px_3px_0px_0px_#0f172a] -translate-x-[1px] -translate-y-[1px]" : "text-slate-600 hover:bg-slate-50 border-transparent hover:border-slate-200"}`}
+              className={`w-full flex items-center gap-3 px-4 py-3 md:py-2.5 min-h-[44px] border-2 transition-all ${activeTab === "katalog" ? "bg-indigo-600 text-white border-slate-900 shadow-[3px_3px_0px_0px_#0f172a] -translate-x-[1px] -translate-y-[1px]" : "text-slate-600 hover:bg-slate-50 border-transparent hover:border-slate-200"}`}
             >
               <BookOpen className="w-4 h-4" />
               <span className="text-xs font-extrabold uppercase tracking-wide text-left">
@@ -4490,7 +4774,7 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
 
             <button
               onClick={() => { setActiveTab("reviews"); setIsMobileSidebarOpen(false); }}
-              className={`w-full flex items-center gap-3 px-4 py-2.5 border-2 transition-all ${activeTab === "reviews" ? "bg-indigo-600 text-white border-slate-900 shadow-[3px_3px_0px_0px_#0f172a] -translate-x-[1px] -translate-y-[1px]" : "text-slate-600 hover:bg-slate-50 border-transparent hover:border-slate-200"}`}
+              className={`w-full flex items-center gap-3 px-4 py-3 md:py-2.5 min-h-[44px] border-2 transition-all ${activeTab === "reviews" ? "bg-indigo-600 text-white border-slate-900 shadow-[3px_3px_0px_0px_#0f172a] -translate-x-[1px] -translate-y-[1px]" : "text-slate-600 hover:bg-slate-50 border-transparent hover:border-slate-200"}`}
             >
               <FileText className="w-4 h-4" />
               <span className="text-xs font-extrabold uppercase tracking-wide text-left">
@@ -4500,7 +4784,7 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
 
             <button
               onClick={() => { setActiveTab("barang_masuk"); setIsMobileSidebarOpen(false); }}
-              className={`w-full flex items-center gap-3 px-4 py-2.5 border-2 transition-all ${activeTab === "barang_masuk" ? "bg-indigo-600 text-white border-slate-900 shadow-[3px_3px_0px_0px_#0f172a] -translate-x-[1px] -translate-y-[1px]" : "text-slate-600 hover:bg-slate-50 border-transparent hover:border-slate-200"}`}
+              className={`w-full flex items-center gap-3 px-4 py-3 md:py-2.5 min-h-[44px] border-2 transition-all ${activeTab === "barang_masuk" ? "bg-indigo-600 text-white border-slate-900 shadow-[3px_3px_0px_0px_#0f172a] -translate-x-[1px] -translate-y-[1px]" : "text-slate-600 hover:bg-slate-50 border-transparent hover:border-slate-200"}`}
             >
               <ArrowDown className="w-4 h-4" />
               <span className="text-xs font-extrabold uppercase tracking-wide text-left">
@@ -4519,7 +4803,7 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
 
             <button
               onClick={() => { setActiveTab("iklan"); setIsMobileSidebarOpen(false); }}
-              className={`w-full flex items-center gap-3 px-4 py-2.5 border-2 transition-all ${activeTab === "iklan" ? "bg-indigo-600 text-white border-slate-900 shadow-[3px_3px_0px_0px_#0f172a] -translate-x-[1px] -translate-y-[1px]" : "text-slate-600 hover:bg-slate-50 border-transparent hover:border-slate-200"}`}
+              className={`w-full flex items-center gap-3 px-4 py-3 md:py-2.5 min-h-[44px] border-2 transition-all ${activeTab === "iklan" ? "bg-indigo-600 text-white border-slate-900 shadow-[3px_3px_0px_0px_#0f172a] -translate-x-[1px] -translate-y-[1px]" : "text-slate-600 hover:bg-slate-50 border-transparent hover:border-slate-200"}`}
             >
               <Megaphone className="w-4 h-4" />
               <span className="text-xs font-extrabold uppercase tracking-wide text-left">
@@ -4529,7 +4813,7 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
 
             <button
               onClick={() => { setActiveTab("branding"); setIsMobileSidebarOpen(false); }}
-              className={`w-full flex items-center gap-3 px-4 py-2.5 border-2 transition-all ${activeTab === "branding" ? "bg-indigo-600 text-white border-slate-900 shadow-[3px_3px_0px_0px_#0f172a] -translate-x-[1px] -translate-y-[1px]" : "text-slate-600 hover:bg-slate-50 border-transparent hover:border-slate-200"}`}
+              className={`w-full flex items-center gap-3 px-4 py-3 md:py-2.5 min-h-[44px] border-2 transition-all ${activeTab === "branding" ? "bg-indigo-600 text-white border-slate-900 shadow-[3px_3px_0px_0px_#0f172a] -translate-x-[1px] -translate-y-[1px]" : "text-slate-600 hover:bg-slate-50 border-transparent hover:border-slate-200"}`}
             >
               <Layout className="w-4 h-4" />
               <span className="text-xs font-extrabold uppercase tracking-wide text-left">
@@ -4548,7 +4832,7 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
 
             <button
               onClick={() => { setActiveTab("pengaturan"); setIsMobileSidebarOpen(false); }}
-              className={`w-full flex items-center gap-3 px-4 py-2.5 border-2 transition-all ${activeTab === "pengaturan" ? "bg-indigo-600 text-white border-slate-900 shadow-[3px_3px_0px_0px_#0f172a] -translate-x-[1px] -translate-y-[1px]" : "text-slate-600 hover:bg-slate-50 border-transparent hover:border-slate-200"}`}
+              className={`w-full flex items-center gap-3 px-4 py-3 md:py-2.5 min-h-[44px] border-2 transition-all ${activeTab === "pengaturan" ? "bg-indigo-600 text-white border-slate-900 shadow-[3px_3px_0px_0px_#0f172a] -translate-x-[1px] -translate-y-[1px]" : "text-slate-600 hover:bg-slate-50 border-transparent hover:border-slate-200"}`}
             >
               <Settings className="w-4 h-4" />
               <span className="text-xs font-extrabold uppercase tracking-wide text-left">
@@ -4608,81 +4892,170 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
       </aside>
 
       {/* Main Content */}
-      <main className="flex-1 flex flex-col min-w-0">
+      <main className="flex-1 flex flex-col min-w-0 overflow-x-hidden">
         {/* Header */}
-        <header className="h-20 bg-white border-b-2 border-slate-900 flex items-center justify-between px-4 md:px-8 shrink-0 relative z-10 gap-2">
-          <div className="flex items-center gap-3">
-            {/* Hamburger menu button on mobile */}
+        <header className="h-16 md:h-20 bg-white border-b-2 border-slate-900 flex items-center justify-between px-3 md:px-8 shrink-0 relative z-10 gap-2">
+          <div className="flex items-center gap-2.5 md:gap-3 min-w-0">
+            {/* Labeled Menu button on mobile */}
             <button
               type="button"
               onClick={() => setIsMobileSidebarOpen(true)}
-              className="p-2 border-2 border-slate-900 shadow-[2px_2px_0px_0px_#0f172a] bg-indigo-50 hover:bg-indigo-100 md:hidden flex items-center justify-center transition-all active:translate-x-[1px] active:translate-y-[1px] active:shadow-[1px_1px_0px_0px_#0f172a]"
-              aria-label="Open sidebar"
+              className="min-h-[44px] px-2.5 py-2 border-2 border-slate-900 shadow-[2px_2px_0px_0px_#0f172a] bg-indigo-50 hover:bg-indigo-100 md:hidden flex items-center justify-center gap-1.5 transition-all active:translate-x-[1px] active:translate-y-[1px] active:shadow-none shrink-0 cursor-pointer"
+              aria-label="Buka menu navigasi"
             >
-              <Menu className="w-5 h-5 text-slate-900" />
+              <Menu className="w-4 h-4 text-slate-900 shrink-0" />
+              <span className="text-[11px] font-black uppercase tracking-wider text-slate-900">Menu</span>
             </button>
-            <div>
-              <h1 className="text-sm sm:text-xl font-black text-slate-900 uppercase tracking-tighter truncate max-w-[180px] sm:max-w-[400px] md:max-w-none">
+            <div className="min-w-0">
+              <h1 className="text-xs sm:text-lg md:text-xl font-black text-slate-900 uppercase tracking-tight truncate">
                 Sistem Manajemen Penjualan
               </h1>
-              <p className="text-[9px] sm:text-[10px] uppercase font-bold tracking-widest text-slate-500 truncate max-w-[180px] sm:max-w-[400px] md:max-w-none">
+              <p className="text-[10px] uppercase font-bold tracking-wider text-slate-500 truncate hidden sm:block">
                 Inventory & Real-time Transaction Ledger
               </p>
             </div>
           </div>
-          <div className="flex items-center gap-3 md:gap-6">
+          <div className="flex items-center gap-2 sm:gap-3 md:gap-6 shrink-0">
             <div className="text-right hidden sm:block">
               <p className="text-xs font-black text-slate-900 uppercase tracking-widest">
                 Admin Utama
               </p>
               <button
+                type="button"
                 onClick={handleLogout}
-                className="text-[10px] font-black text-indigo-600 hover:text-indigo-800 uppercase tracking-widest"
+                className="text-[10px] font-black text-indigo-600 hover:text-indigo-800 uppercase tracking-widest cursor-pointer"
               >
                 Sign Out
               </button>
             </div>
-            {/* Sign Out button only on mobile view */}
-            <div className="sm:hidden text-right">
-              <button
-                onClick={handleLogout}
-                className="text-[10px] font-black text-rose-600 hover:text-rose-800 uppercase tracking-widest"
-              >
-                Sign Out
-              </button>
-            </div>
-            <div className="w-10 h-10 md:w-12 md:h-12 border-2 border-slate-900 bg-white flex items-center justify-center shadow-[2px_2px_0px_0px_#0f172a] md:shadow-[3px_3px_0px_0px_#0f172a] shrink-0">
+            {/* Sign Out button only on mobile view with proper tap target */}
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="sm:hidden min-h-[44px] px-2.5 text-[11px] font-black text-rose-600 hover:text-rose-800 uppercase tracking-wider flex items-center cursor-pointer"
+            >
+              Sign Out
+            </button>
+            <div className="w-9 h-9 md:w-12 md:h-12 border-2 border-slate-900 bg-white hidden xs:flex sm:flex items-center justify-center shadow-[2px_2px_0px_0px_#0f172a] md:shadow-[3px_3px_0px_0px_#0f172a] shrink-0">
               <span className="font-black text-slate-900 uppercase">A</span>
             </div>
           </div>
         </header>
 
         {/* Dashboard Content Area */}
-        <div className="p-3 md:p-5 grid grid-cols-12 gap-4 flex-1 overflow-y-auto overflow-x-hidden min-w-0">
+        <div className="p-2.5 sm:p-4 md:p-5 flex flex-col md:grid md:grid-cols-12 gap-4 flex-1 overflow-y-auto overflow-x-hidden min-w-0">
+          {/* Toast Popup 3 Detik: Monitor Persentase Laba terhadap HPP (muncul 3 detik saat paste rekapan di Input Penjualan & Input DS) */}
+          {pasteHppToast && (
+            <div
+              key={pasteHppToast.key}
+              className="fixed top-4 sm:top-6 left-1/2 -translate-x-1/2 z-50 pointer-events-auto transition-all w-[min(360px,92vw)]"
+            >
+              <div className="bg-white border-2 border-slate-900 shadow-[6px_6px_0px_0px_#0f172a] rounded-sm overflow-hidden">
+                {/* Top Status Header */}
+                <div className="bg-slate-900 text-white px-3 py-1.5 flex items-center justify-between text-[10px] font-black uppercase tracking-wider">
+                  <div className="flex items-center gap-1.5">
+                    <Percent className="w-3.5 h-3.5 text-amber-400 stroke-[3px]" />
+                    <span>Persentase Laba thd HPP</span>
+                  </div>
+                </div>
+
+                {/* Content Stat */}
+                <div className="p-3 bg-white">
+                  <div className="flex items-baseline gap-2">
+                    <span
+                      className={`text-2xl sm:text-3xl font-black font-mono leading-none ${
+                        pasteHppToast.pct === null
+                          ? "text-slate-400"
+                          : pasteHppToast.pct < 0
+                          ? "text-rose-600"
+                          : pasteHppToast.pct < 25
+                          ? "text-amber-700"
+                          : "text-emerald-700"
+                      }`}
+                    >
+                      {pasteHppToast.pct !== null
+                        ? `${pasteHppToast.pct > 0 ? "+" : ""}${pasteHppToast.pct.toFixed(1)}%`
+                        : "HPP 0"}
+                    </span>
+                    <span
+                      className={`text-[9px] font-black px-1.5 py-0.5 rounded uppercase ${
+                        pasteHppToast.pct === null
+                          ? "bg-slate-200 text-slate-700"
+                          : pasteHppToast.pct < 0
+                          ? "bg-rose-600 text-white animate-pulse"
+                          : pasteHppToast.pct < 25
+                          ? "bg-amber-400 text-slate-950 font-black"
+                          : "bg-emerald-600 text-white"
+                      }`}
+                    >
+                      {pasteHppToast.pct === null
+                        ? "Data HPP 0"
+                        : pasteHppToast.pct < 0
+                        ? "RUGI"
+                        : pasteHppToast.pct < 25
+                        ? "MARGIN TIPIS"
+                        : "SEHAT"}
+                    </span>
+                    {pasteHppToast.dangerCount > 0 && (
+                      <span className="text-[9px] font-black px-1.5 py-0.5 rounded uppercase bg-rose-100 text-rose-700 border border-rose-300">
+                        ⚠️ {pasteHppToast.dangerCount} Minus
+                      </span>
+                    )}
+                  </div>
+
+                  <p className="text-[10px] text-slate-600 font-medium mt-1">
+                    Laba:{" "}
+                    <strong
+                      className={
+                        pasteHppToast.totalLaba >= 0
+                          ? "text-emerald-700 font-mono font-black"
+                          : "text-rose-600 font-mono font-black"
+                      }
+                    >
+                      Rp {pasteHppToast.totalLaba.toLocaleString("id-ID")}
+                    </strong>
+                    {" • "}
+                    HPP:{" "}
+                    <span className="font-mono text-slate-700 font-bold">
+                      Rp {pasteHppToast.totalHpp.toLocaleString("id-ID")}
+                    </span>
+                    {" • "}
+                    Jual:{" "}
+                    <span className="font-mono text-slate-700 font-bold">
+                      Rp {pasteHppToast.totalPenjualan.toLocaleString("id-ID")}
+                    </span>
+                  </p>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* SALES FORM TAB */}
           {activeTab === "form" && (
-            <section className="col-span-12 flex flex-col pt-2">
+            <section className="md:col-span-12 flex flex-col pt-1 md:pt-2 min-w-0">
               <div
-                className="bg-white border-2 border-slate-900 flex flex-col flex-1 overflow-hidden shadow-[8px_8px_0px_0px_#0f172a]"
+                className="bg-white border-2 border-slate-900 flex flex-col flex-1 overflow-hidden shadow-[4px_4px_0px_0px_#0f172a] md:shadow-[8px_8px_0px_0px_#0f172a]"
                 onPaste={handlePasteSales}
               >
                 {/* Header Action Bar */}
-                <div className="p-3 md:p-4 border-b-2 border-slate-900 flex flex-col xl:flex-row xl:items-center justify-between bg-slate-50 gap-4">
+                <div className="p-3 md:p-4 border-b-2 border-slate-900 flex flex-col xl:flex-row xl:items-center justify-between bg-slate-50 gap-3 md:gap-4">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <h2 className="text-sm md:text-base font-black text-slate-900 flex items-center gap-2 uppercase tracking-widest leading-none">
                       <LayoutDashboard className="w-4 h-4" /> <span className="hidden sm:inline">Input Transaksi Baru</span><span className="sm:hidden">Input Transaksi</span>
                     </h2>
                     <div className="flex gap-2 items-center">
                       <button
+                        type="button"
                         onClick={handleSaveDraftSales}
-                        className="flex-1 sm:flex-none px-3 md:px-5 py-1.5 md:py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold uppercase tracking-wider text-[10px] md:text-xs transition-colors flex items-center justify-center gap-1.5 border-2 border-slate-900 shadow-[1.5px_1.5px_0px_0px_#0f172a] md:shadow-[2.5px_2.5px_0px_0px_#0f172a] hover:translate-y-[1px] hover:translate-x-[1px] hover:shadow-[1px_1px_0px_0px_#0f172a] active:translate-y-[1.5px] active:translate-x-[1.5px] active:shadow-none"
+                        className="flex-1 sm:flex-none min-h-[44px] md:min-h-0 px-3 md:px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold uppercase tracking-wider text-xs transition-colors flex items-center justify-center gap-1.5 border-2 border-slate-900 shadow-[2px_2px_0px_0px_#0f172a] active:translate-y-[1px] active:shadow-none cursor-pointer"
                       >
                         Simpan
                       </button>
                       <button
+                        type="button"
                         onClick={handleUndo}
                         disabled={history.length === 0}
-                        className={`px-2.5 md:px-3.5 py-1.5 md:py-2 font-bold uppercase tracking-wider text-[10px] md:text-xs transition-colors flex items-center justify-center gap-1.5 border-2 border-slate-900 shadow-[1.5px_1.5px_0px_0px_#0f172a] md:shadow-[2.5px_2.5px_0px_0px_#0f172a] ${history.length === 0 ? "bg-slate-100 text-slate-400 cursor-not-allowed shadow-none border-slate-300" : "bg-white hover:bg-slate-50 text-slate-900 active:translate-y-[1px] active:translate-x-[1px]"}`}
+                        className={`min-h-[44px] md:min-h-0 px-3.5 py-2 font-bold uppercase tracking-wider text-xs transition-colors flex items-center justify-center gap-1.5 border-2 border-slate-900 shadow-[2px_2px_0px_0px_#0f172a] ${history.length === 0 ? "bg-slate-100 text-slate-400 cursor-not-allowed shadow-none border-slate-300" : "bg-white hover:bg-slate-50 text-slate-900 active:translate-y-[1px] cursor-pointer"}`}
                       >
                          Undo
                       </button>
@@ -4854,26 +5227,31 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
 
                        return (
                          <div key={draft.id} className="bg-white border-2 border-slate-900 overflow-hidden shadow-[4px_4px_0px_0px_#0f172a] hover:translate-y-[-2px] transition-transform">
-                            <div className="bg-slate-900 p-3 flex justify-between items-center">
+                            <div className="bg-slate-900 px-3 py-2 flex justify-between items-center">
                               <div className="flex items-center gap-2">
                                 <div className="bg-indigo-500 text-white w-5 h-5 flex items-center justify-center text-[10px] font-black rounded-sm">
                                   {idx + 1}
                                 </div>
                                 <span className="text-[10px] font-black text-white uppercase tracking-widest">Draft Paket</span>
                               </div>
-                              <button onClick={() => handleRemoveDraftRow(draft.id)} className="p-1.5 bg-rose-500 text-white border border-rose-600 rounded active:translate-y-[1px] transition-all">
-                                <Trash2 className="w-3.5 h-3.5" />
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveDraftRow(draft.id)}
+                                aria-label={`Hapus draft paket #${idx + 1}`}
+                                className="min-w-[40px] min-h-[40px] p-2 bg-rose-500 text-white border border-rose-600 rounded flex items-center justify-center active:translate-y-[1px] transition-all cursor-pointer"
+                              >
+                                <Trash2 className="w-4 h-4" />
                               </button>
                             </div>
-                            <div className="p-4 space-y-4">
-                              <div className="grid grid-cols-2 gap-3">
-                                <div className="space-y-1">
+                            <div className="p-3.5 space-y-3.5">
+                              <div className="grid grid-cols-2 gap-2.5">
+                                <div className="space-y-1 min-w-0">
                                   <label className="text-[10px] font-black text-slate-500 uppercase tracking-tight flex items-center gap-1">
                                     <Calendar className="w-2.5 h-2.5" /> Tanggal
                                   </label>
                                   <input type="text" className="w-full bg-slate-50 border border-slate-300 p-2.5 text-xs font-black text-slate-900 rounded focus:border-indigo-500 transition-colors outline-none" value={draft.tanggalOrder} onChange={(e) => handleUpdateDraft(draft.id, "tanggalOrder", e.target.value)} />
                                 </div>
-                                <div className="space-y-1">
+                                <div className="space-y-1 min-w-0">
                                   <label className="text-[10px] font-black text-slate-500 uppercase tracking-tight flex items-center gap-1">
                                     <Type className="w-2.5 h-2.5" /> Channel
                                   </label>
@@ -4886,8 +5264,8 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                                   <FileText className="w-2.5 h-2.5" /> No Resi / Ekspedisi
                                 </label>
                                 <div className="flex gap-2">
-                                  <input type="text" placeholder="Resi" className="flex-1 bg-slate-50 border border-slate-300 p-2.5 text-xs font-black text-slate-900 rounded focus:border-indigo-500 transition-colors outline-none" value={draft.noResi} onChange={(e) => handleUpdateDraft(draft.id, "noResi", e.target.value)} />
-                                  <input type="text" placeholder="Kurir" className="w-24 bg-slate-50 border border-slate-300 p-2.5 text-xs font-black text-slate-900 rounded focus:border-indigo-500 transition-colors outline-none" value={draft.namaEkspedisi} onChange={(e) => handleUpdateDraft(draft.id, "namaEkspedisi", e.target.value)} />
+                                  <input type="text" placeholder="Resi" className="flex-1 min-w-0 bg-slate-50 border border-slate-300 p-2.5 text-xs font-black text-slate-900 rounded focus:border-indigo-500 transition-colors outline-none" value={draft.noResi} onChange={(e) => handleUpdateDraft(draft.id, "noResi", e.target.value)} />
+                                  <input type="text" placeholder="Kurir" className="w-24 sm:w-28 shrink-0 bg-slate-50 border border-slate-300 p-2.5 text-xs font-black text-slate-900 rounded focus:border-indigo-500 transition-colors outline-none" value={draft.namaEkspedisi} onChange={(e) => handleUpdateDraft(draft.id, "namaEkspedisi", e.target.value)} />
                                 </div>
                               </div>
 
@@ -4933,165 +5311,93 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                 </div>
               </div>
 
-              {/* Toast Popup 3 Detik: Monitor Persentase Laba terhadap HPP (muncul 3 detik, tanpa klik & tanpa window tambahan) */}
-              {pasteHppToast && (
-                <div
-                  key={pasteHppToast.key}
-                  className="fixed top-6 left-1/2 -translate-x-1/2 z-50 pointer-events-auto transition-all"
-                  style={{ minWidth: "320px", maxWidth: "94vw" }}
-                >
-                  <div className="bg-white border-2 border-slate-900 shadow-[6px_6px_0px_0px_#0f172a] rounded-sm overflow-hidden">
-                    {/* Top Status Header */}
-                    <div className="bg-slate-900 text-white px-3 py-1.5 flex items-center justify-between text-[10px] font-black uppercase tracking-wider">
-                      <div className="flex items-center gap-1.5">
-                        <Percent className="w-3.5 h-3.5 text-amber-400 stroke-[3px]" />
-                        <span>Persentase Laba thd HPP</span>
-                      </div>
-                    </div>
-
-                    {/* Content Stat */}
-                    <div className="p-3 bg-white">
-                      <div className="flex items-baseline gap-2">
-                        <span
-                          className={`text-2xl sm:text-3xl font-black font-mono leading-none ${
-                            pasteHppToast.pct === null
-                              ? "text-slate-400"
-                              : pasteHppToast.pct < 0
-                              ? "text-rose-600"
-                              : pasteHppToast.pct < 25
-                              ? "text-amber-700"
-                              : "text-emerald-700"
-                          }`}
-                        >
-                          {pasteHppToast.pct !== null
-                            ? `${pasteHppToast.pct > 0 ? "+" : ""}${pasteHppToast.pct.toFixed(1)}%`
-                            : "HPP 0"}
-                        </span>
-                        <span
-                          className={`text-[9px] font-black px-1.5 py-0.5 rounded uppercase ${
-                            pasteHppToast.pct === null
-                              ? "bg-slate-200 text-slate-700"
-                              : pasteHppToast.pct < 0
-                              ? "bg-rose-600 text-white animate-pulse"
-                              : pasteHppToast.pct < 25
-                              ? "bg-amber-400 text-slate-950 font-black"
-                              : "bg-emerald-600 text-white"
-                          }`}
-                        >
-                          {pasteHppToast.pct === null
-                            ? "Data HPP 0"
-                            : pasteHppToast.pct < 0
-                            ? "RUGI"
-                            : pasteHppToast.pct < 25
-                            ? "MARGIN TIPIS"
-                            : "SEHAT"}
-                        </span>
-                        {pasteHppToast.dangerCount > 0 && (
-                          <span className="text-[9px] font-black px-1.5 py-0.5 rounded uppercase bg-rose-100 text-rose-700 border border-rose-300">
-                            ⚠️ {pasteHppToast.dangerCount} Minus
-                          </span>
-                        )}
-                      </div>
-
-                      <p className="text-[10px] text-slate-600 font-medium mt-1">
-                        Laba:{" "}
-                        <strong
-                          className={
-                            pasteHppToast.totalLaba >= 0
-                              ? "text-emerald-700 font-mono font-black"
-                              : "text-rose-600 font-mono font-black"
-                          }
-                        >
-                          Rp {pasteHppToast.totalLaba.toLocaleString("id-ID")}
-                        </strong>
-                        {" • "}
-                        HPP:{" "}
-                        <span className="font-mono text-slate-700 font-bold">
-                          Rp {pasteHppToast.totalHpp.toLocaleString("id-ID")}
-                        </span>
-                        {" • "}
-                        Jual:{" "}
-                        <span className="font-mono text-slate-700 font-bold">
-                          Rp {pasteHppToast.totalPenjualan.toLocaleString("id-ID")}
-                        </span>
-                      </p>
-                    </div>
-                  </div>
-                </div>
-              )}
             </section>
           )}
 
           {activeTab === "input_penjualan_ds" && (
-            <section className="col-span-12 flex flex-col pt-2 md:pt-4">
+            <section className="md:col-span-12 flex flex-col pt-1 md:pt-4 min-w-0">
               <div
-                className="bg-white border-2 border-slate-900 flex flex-col flex-1 overflow-hidden shadow-[6px_6px_0px_0px_#0f172a] md:shadow-[8px_8px_0px_0px_#0f172a]"
+                className="bg-white border-2 border-slate-900 flex flex-col flex-1 overflow-hidden shadow-[4px_4px_0px_0px_#0f172a] md:shadow-[6px_6px_0px_0px_#0f172a]"
                 onPaste={handlePasteSalesDS}
               >
                 {/* Header Action Bar */}
                 <div className="p-3 md:p-4 border-b-2 border-slate-900 flex flex-col lg:flex-row lg:items-center justify-between bg-slate-50 gap-3 md:gap-4">
                   <div className="flex flex-col sm:flex-row sm:items-center gap-3 w-full lg:w-auto">
-                    <h2 className="text-sm md:text-base font-black text-slate-900 flex items-center gap-2 uppercase tracking-widest leading-none shrink-0">
+                    <h2 className="text-sm md:text-base font-black text-slate-900 flex items-center gap-2 tracking-tight leading-none shrink-0">
                       <ShoppingBag className="w-4 h-4 text-indigo-600" /> 
                       <span className="hidden sm:inline">Input Penjualan Dropship (DS)</span>
-                      <span className="sm:hidden">Input DS</span>
+                      <span className="sm:hidden">Input Penjualan DS</span>
                     </h2>
                     
-                    {/* Action Buttons Group */}
+                    {/* Action Buttons Group: 1 Primary CTA (Simpan DS) + Flat Secondary Controls */}
                     <div className="flex flex-wrap items-center gap-2">
-                      {/* Simpan DS Button */}
+                      {/* Primary CTA */}
                       <button
+                        type="button"
                         onClick={handleSaveDraftSalesDS}
-                        className="h-9 px-3.5 md:px-4 bg-indigo-600 hover:bg-indigo-700 text-white font-black uppercase tracking-wider text-[10px] md:text-xs transition-all flex items-center justify-center gap-1.5 border-2 border-slate-900 shadow-[2px_2px_0px_0px_#0f172a] hover:-translate-y-[1px] hover:-translate-x-[1px] hover:shadow-[3px_3px_0px_0px_#0f172a] active:translate-y-[1px] active:translate-x-[1px] active:shadow-none cursor-pointer"
+                        className="min-h-[44px] md:min-h-0 md:h-9 px-3.5 md:px-4 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs transition-colors flex items-center justify-center gap-1.5 border-2 border-slate-900 shadow-[2px_2px_0px_0px_#0f172a] active:translate-y-[1px] active:shadow-none cursor-pointer"
                         title="Simpan semua data draft dropship ke database"
                       >
-                        <Save className="w-3.5 h-3.5 stroke-[2.5px]" />
+                        <Save className="w-3.5 h-3.5 stroke-[2.25px]" />
                         <span>Simpan DS</span>
                       </button>
 
                       {/* Tambah Baris Button */}
                       <button
+                        type="button"
                         onClick={handleAddRowDS}
-                        className="h-9 px-3 md:px-3.5 bg-emerald-600 hover:bg-emerald-700 text-white font-black uppercase tracking-wider text-[10px] md:text-xs transition-all flex items-center justify-center gap-1.5 border-2 border-slate-900 shadow-[2px_2px_0px_0px_#0f172a] hover:-translate-y-[1px] hover:-translate-x-[1px] hover:shadow-[3px_3px_0px_0px_#0f172a] active:translate-y-[1px] active:translate-x-[1px] active:shadow-none cursor-pointer"
+                        className="min-h-[44px] md:min-h-0 md:h-9 px-3 bg-white hover:bg-slate-100 text-slate-900 font-bold text-xs transition-colors flex items-center justify-center gap-1.5 border-2 border-slate-900 cursor-pointer"
                         title="Tambah 1 kartu draft dropship baru"
                       >
-                        <Plus className="w-3.5 h-3.5 stroke-[2.5px]" />
+                        <Plus className="w-3.5 h-3.5 text-slate-700 stroke-[2.25px]" />
                         <span>Tambah Baris</span>
                       </button>
 
                       {/* Undo Button */}
                       <button
+                        type="button"
                         onClick={handleUndoDS}
                         disabled={historyDS.length === 0}
-                        className={`h-9 px-3 font-black uppercase tracking-wider text-[10px] md:text-xs transition-all flex items-center justify-center gap-1.5 border-2 border-slate-900 shadow-[2px_2px_0px_0px_#0f172a] ${
+                        className={`min-h-[44px] md:min-h-0 md:h-9 px-3 font-bold text-xs transition-colors flex items-center justify-center gap-1.5 border-2 ${
                           historyDS.length === 0
-                            ? "bg-slate-100 text-slate-400 cursor-not-allowed shadow-none border-slate-300"
-                            : "bg-white hover:bg-slate-50 text-slate-800 hover:-translate-y-[1px] hover:-translate-x-[1px] hover:shadow-[3px_3px_0px_0px_#0f172a] active:translate-y-[1px] active:translate-x-[1px] active:shadow-none cursor-pointer"
+                            ? "bg-slate-100 text-slate-400 cursor-not-allowed border-slate-300"
+                            : "bg-white hover:bg-slate-100 text-slate-800 border-slate-300 hover:border-slate-900 cursor-pointer"
                         }`}
                         title="Batalkan perubahan draft terakhir"
                       >
-                        <Undo className="w-3.5 h-3.5 stroke-[2.5px]" />
+                        <Undo className="w-3.5 h-3.5 stroke-[2.25px]" />
                         <span>Undo</span>
                       </button>
 
+                      {/* Kelola Daftar HPP DS Button */}
+                      <button
+                        type="button"
+                        onClick={() => setIsDsHppModalOpen(true)}
+                        className="min-h-[44px] md:min-h-0 md:h-9 px-3 bg-white hover:bg-slate-100 text-slate-800 font-bold text-xs transition-colors flex items-center justify-center gap-1.5 border-2 border-slate-300 hover:border-slate-900 cursor-pointer"
+                        title="Lihat, edit, tambah, atau update daftar HPP (Harga Beli) DS dari CSV"
+                      >
+                        <Tag className="w-3.5 h-3.5 text-indigo-600 stroke-[2.25px]" />
+                        <span>Daftar HPP ({dsHppCatalog.length})</span>
+                      </button>
+
                       {/* Divider */}
-                      <div className="h-6 w-px bg-slate-300 mx-0.5 hidden sm:block" />
+                      <div className="h-5 w-px bg-slate-300 mx-0.5 hidden sm:block" />
 
                       {/* Secured Reset Button */}
                       {showResetConfirmDS ? (
-                        <div className="flex items-center gap-1 bg-rose-50 border-2 border-rose-400 p-0.5 rounded shadow-sm animate-fadeIn">
-                          <span className="text-[9px] font-black text-rose-700 uppercase px-1.5">Kosongkan Draft?</span>
+                        <div className="flex items-center gap-1.5 bg-rose-50 border border-rose-300 px-2 py-1 rounded">
+                          <span className="text-[10px] font-bold text-rose-800">Kosongkan Draft?</span>
                           <button
                             type="button"
                             onClick={confirmResetDS}
-                            className="h-7 px-2 bg-rose-600 hover:bg-rose-700 text-white font-black uppercase tracking-tight text-[9px] rounded flex items-center justify-center transition-all cursor-pointer shadow-sm"
+                            className="min-h-[36px] md:min-h-0 md:h-7 px-2.5 bg-rose-600 hover:bg-rose-700 text-white font-bold text-[10px] rounded flex items-center justify-center transition-colors cursor-pointer"
                           >
                             Ya, Reset
                           </button>
                           <button
                             type="button"
                             onClick={() => setShowResetConfirmDS(false)}
-                            className="h-7 px-2 bg-white text-slate-700 hover:bg-slate-100 border border-slate-300 font-bold uppercase tracking-tight text-[9px] rounded flex items-center justify-center transition-all cursor-pointer"
+                            className="min-h-[36px] md:min-h-0 md:h-7 px-2 bg-white text-slate-700 hover:bg-slate-100 border border-slate-300 font-semibold text-[10px] rounded flex items-center justify-center transition-colors cursor-pointer"
                           >
                             Batal
                           </button>
@@ -5100,23 +5406,23 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                         <button
                           type="button"
                           onClick={() => setShowResetConfirmDS(true)}
-                          className="h-9 px-2.5 md:px-3 bg-white hover:bg-rose-50 text-rose-600 hover:text-rose-700 font-bold uppercase tracking-wider text-[10px] md:text-xs transition-all flex items-center justify-center gap-1 border-2 border-slate-300 hover:border-rose-400 cursor-pointer"
+                          className="min-h-[44px] md:min-h-0 md:h-9 px-2.5 bg-white hover:bg-rose-50 text-slate-600 hover:text-rose-700 font-semibold text-xs transition-colors flex items-center justify-center gap-1.5 border-2 border-slate-300 hover:border-rose-400 cursor-pointer"
                           title="Kosongkan form draft dropship"
                         >
-                          <RefreshCcw className="w-3 h-3 text-rose-500" />
+                          <RefreshCcw className="w-3.5 h-3.5" />
                           <span>Reset</span>
                         </button>
                       )}
                     </div>
                   </div>
                   
-                  {/* Summary Metric Counters */}
-                  <div className="flex items-center gap-3 sm:gap-4 justify-between lg:justify-end border-t lg:border-t-0 pt-2 lg:pt-0 border-slate-200">
-                    <div className="flex items-center gap-2">
-                      <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">
+                  {/* Summary Metric Counters (Flat, clean hierarchy) */}
+                  <div className="flex flex-wrap items-center gap-3 sm:gap-4 justify-between lg:justify-end border-t lg:border-t-0 pt-2 lg:pt-0 border-slate-200">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[11px] font-semibold text-slate-600">
                         Pesanan
                       </span>
-                      <span className="text-sm md:text-base font-black text-slate-900 border-2 border-slate-900 px-2.5 py-0.5 bg-white font-mono shadow-[1.5px_1.5px_0px_0px_#0f172a]">
+                      <span className="text-sm font-black text-slate-900 border border-slate-300 px-2 py-0.5 bg-white font-mono tabular-nums rounded-sm">
                         {
                           draftSalesDS.filter(
                             (d) =>
@@ -5128,57 +5434,138 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                         }
                       </span>
                     </div>
-                    <div className="flex items-center gap-2">
-                      <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider text-right">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[11px] font-semibold text-slate-600">
                         Laba DS
                       </span>
-                      <span className="text-sm md:text-base font-black text-green-800 border-2 border-green-800 px-2.5 py-0.5 bg-green-50 font-mono shadow-[1.5px_1.5px_0px_0px_#15803d]">
+                      <span className="text-sm font-black text-emerald-800 border border-emerald-300 px-2 py-0.5 bg-emerald-50 font-mono tabular-nums rounded-sm">
                         Rp{" "}
                         {draftSalesDS
                           .reduce((acc, draft) => acc + (Number(draft.laba) || 0), 0)
                           .toLocaleString("id-ID")}
                       </span>
                     </div>
+                    {(() => {
+                      const totalDsHpp = draftSalesDS.reduce(
+                        (acc, draft) => acc + Math.round((Number(draft.hpp) || 0) * (Number(draft.qty) || 1)),
+                        0,
+                      );
+                      const totalDsLaba = draftSalesDS.reduce(
+                        (acc, draft) => acc + (Number(draft.laba) || 0),
+                        0,
+                      );
+                      const overallDsPct = totalDsHpp > 0 ? (totalDsLaba / totalDsHpp) * 100 : null;
+                      return (
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[11px] font-semibold text-slate-600">
+                            Laba/HPP
+                          </span>
+                          <span
+                            className={`text-sm font-black border px-2 py-0.5 font-mono tabular-nums rounded-sm ${
+                              overallDsPct === null
+                                ? "text-slate-400 border-slate-300 bg-white"
+                                : overallDsPct < 0
+                                ? "text-rose-800 border-rose-300 bg-rose-50"
+                                : overallDsPct < 25
+                                ? "text-amber-800 border-amber-300 bg-amber-50"
+                                : "text-emerald-800 border-emerald-300 bg-emerald-50"
+                            }`}
+                          >
+                            {overallDsPct !== null
+                              ? `${overallDsPct > 0 ? "+" : ""}${overallDsPct.toFixed(1)}%`
+                              : "-"}
+                          </span>
+                        </div>
+                      );
+                    })()}
                   </div>
                 </div>
 
                 {/* Drafting Area */}
-                <div className="flex-1 overflow-y-auto min-h-[300px] bg-slate-100/70 p-4 md:p-6">
+                <div className="flex-1 overflow-y-auto min-h-[300px] bg-slate-100/70 p-3 sm:p-4 md:p-6">
                   {draftSalesDS.length === 0 ? (
-                    <div className="p-12 md:p-16 text-center border-2 border-dashed border-slate-300 bg-white flex flex-col items-center justify-center gap-3 min-h-[340px] rounded-lg">
-                      <div className="w-14 h-14 rounded-full bg-indigo-50 border-2 border-indigo-200 flex items-center justify-center text-indigo-600 shadow-sm">
-                        <ShoppingBag className="w-7 h-7" />
+                    <div className="p-8 sm:p-12 md:p-16 text-center border-2 border-dashed border-slate-300 bg-white flex flex-col items-center justify-center gap-3 min-h-[260px] md:min-h-[320px] rounded-sm">
+                      <div className="w-12 h-12 rounded-sm bg-slate-100 border border-slate-300 flex items-center justify-center text-slate-700">
+                        <ShoppingBag className="w-6 h-6" />
                       </div>
                       <div>
-                        <p className="text-sm font-black text-slate-800 uppercase tracking-widest">Antrian Dropship Kosong</p>
-                        <p className="text-xs text-slate-500 font-medium mt-1.5 max-w-md text-center leading-relaxed">
-                          Silakan langsung <span className="font-bold text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-200">Paste (Ctrl+V)</span> rincian invoice / teks Dropship di mana saja pada layar ini, atau klik tombol <span className="font-bold text-slate-800">Tambah Baris</span> di bar atas.
+                        <p className="text-sm font-black text-slate-900">Belum ada draft pesanan Dropship</p>
+                        <p className="text-xs text-slate-600 font-medium mt-1.5 max-w-md text-center leading-relaxed">
+                          Tempel (<kbd className="font-mono font-bold text-slate-800 bg-slate-100 px-1.5 py-0.5 rounded-sm border border-slate-300">Ctrl+V</kbd>) baris data dari spreadsheet di layar ini, atau klik <span className="font-bold text-slate-900">Tambah Baris</span> untuk mengisi manual.
                         </p>
                       </div>
                     </div>
                   ) : (
-                    <div className={`grid gap-4 md:gap-6 animate-fadeIn w-full ${draftSalesDS.length === 1 ? 'grid-cols-1 max-w-5xl mx-auto' : 'grid-cols-1 xl:grid-cols-2 2xl:grid-cols-3'}`}>
+                    <div className={`grid gap-4 md:gap-5 w-full ${draftSalesDS.length === 1 ? 'grid-cols-1 max-w-5xl mx-auto' : 'grid-cols-1 md:grid-cols-2 2xl:grid-cols-3'}`}>
                       {draftSalesDS.map((draft, idx) => {
                         const hppNum = draft.hpp || 0;
                         const qtyNum = Number(draft.qty) || 1;
                         const totalPenjualanNum = draft.totalPenjualan || 0;
                         const okNum = draft.ongkosKirim || 0;
-                        const autoLaba = totalPenjualanNum - (hppNum * qtyNum) - okNum;
+                        const totalHppCard = Math.round(hppNum * qtyNum);
+                        const autoLaba = totalPenjualanNum - totalHppCard - okNum;
+                        const pctLabaCard = totalHppCard > 0 ? (autoLaba / totalHppCard) * 100 : null;
+                        const smartHppAnalysis = analyzeDsHpp(draft.namaProduk, dsHppCatalog);
+                        const hasManualOverride = Boolean(draft.manualHppItems && draft.manualHppItems.length > 0);
+                        const manualTotalHpp = hasManualOverride
+                          ? draft.manualHppItems!.reduce(
+                              (sum, it) => sum + Math.round((Number(it.hargaBeli) || 0) * (Number(it.qty) || 1)),
+                              0
+                            )
+                          : 0;
+                        const expectedTotalHpp = hasManualOverride
+                          ? manualTotalHpp
+                          : smartHppAnalysis
+                            ? (smartHppAnalysis.hasMultipleItems || smartHppAnalysis.hasExplicitQty
+                                ? smartHppAnalysis.totalHpp
+                                : smartHppAnalysis.unitHpp * qtyNum)
+                            : 0;
+                        const recommendedInputHpp = hasManualOverride
+                          ? (() => {
+                              const rawPerQty = qtyNum <= 1 ? manualTotalHpp : manualTotalHpp / qtyNum;
+                              return Number.isInteger(rawPerQty) ? rawPerQty : Number(rawPerQty.toFixed(2));
+                            })()
+                          : smartHppAnalysis
+                            ? computeRecommendedInputHpp(smartHppAnalysis, qtyNum)
+                            : 0;
+                        const isHppSynced = (hasManualOverride || Boolean(smartHppAnalysis))
+                          ? Math.abs(totalHppCard - expectedTotalHpp) <= 1
+                          : false;
+                        const displayGroups = hasManualOverride
+                          ? draft.manualHppItems!.map((it) => ({
+                              namaProduk: it.namaProduk || "Produk Custom",
+                              qty: Math.max(1, Number(it.qty) || 1),
+                              subtotal: Math.round((Number(it.hargaBeli) || 0) * Math.max(1, Number(it.qty) || 1)),
+                            }))
+                          : smartHppAnalysis
+                            ? smartHppAnalysis.groupedItems.map((g) => {
+                                const useCardQty =
+                                  !smartHppAnalysis.hasMultipleItems &&
+                                  !smartHppAnalysis.hasExplicitQty &&
+                                  qtyNum > 1;
+                                return {
+                                  namaProduk: g.item.namaProduk,
+                                  qty: useCardQty ? qtyNum : g.qty,
+                                  subtotal: useCardQty ? expectedTotalHpp : g.subtotal,
+                                };
+                              })
+                            : [];
+                        const isEditingThisDetection = editingDetectionDraftId === draft.id;
 
                         return (
-                          <div key={draft.id} className="bg-white border-2 border-slate-900 shadow-[4px_4px_0px_0px_#0f172a] hover:shadow-[6px_6px_0px_0px_#0f172a] transition-all flex flex-col justify-between rounded-sm w-full">
+                          <div key={draft.id} className="bg-white border-2 border-slate-900 shadow-[4px_4px_0px_0px_#0f172a] flex flex-col justify-between rounded-sm w-full">
                             <div>
                               {/* Header Card */}
-                              <div className="bg-slate-900 px-4 py-2.5 flex justify-between items-center">
-                                <div className="flex items-center gap-2.5">
-                                  <span className="bg-indigo-600 text-white text-xs font-black px-2 py-0.5 rounded-sm">
+                              <div className="bg-slate-900 px-3 sm:px-4 py-2 flex justify-between items-center">
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <span className="bg-white text-slate-900 text-xs font-black px-2 py-0.5 rounded-sm font-mono shrink-0">
                                     #{idx + 1}
                                   </span>
-                                  <span className="text-xs font-black text-white uppercase tracking-wider">
+                                  <span className="text-xs font-bold text-white tracking-wide truncate">
                                     Draft Dropship
                                   </span>
                                   {draft.kodeSupplier && (
-                                    <span className="text-[10px] font-extrabold text-amber-300 bg-slate-800 px-2 py-0.5 rounded border border-slate-700">
+                                    <span className="text-[11px] font-bold text-slate-200 bg-slate-800 px-2 py-0.5 rounded-sm border border-slate-700 font-mono shrink-0">
                                       {draft.kodeSupplier}
                                     </span>
                                   )}
@@ -5186,51 +5573,52 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                                 <button
                                   type="button"
                                   onClick={() => handleRemoveDraftRowDS(draft.id)}
-                                  className="p-1.5 text-slate-300 hover:text-white hover:bg-rose-600 rounded transition-colors cursor-pointer"
+                                  className="min-w-[44px] min-h-[44px] md:min-w-0 md:min-h-0 p-2 md:p-1.5 text-slate-300 hover:text-white hover:bg-rose-600 rounded-sm transition-colors cursor-pointer flex items-center justify-center shrink-0"
                                   title="Hapus baris draft ini"
+                                  aria-label={`Hapus draft dropship #${idx + 1}`}
                                 >
                                   <Trash2 className="w-4 h-4" />
                                 </button>
                               </div>
 
-                              {/* Form Fields - Spacious Responsive Grid */}
+                              {/* Form Fields - Flat Inputs with Clean Borders */}
                               <div className="p-4 sm:p-5 space-y-3.5">
                                 {/* Row 1: Supplier, Tgl Order, Channel */}
                                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                                  <div className="space-y-1.5">
-                                    <label className="text-xs font-bold text-slate-700 uppercase tracking-tight block">Supplier</label>
-                                    <div className="relative group/select">
+                                  <div className="space-y-1">
+                                    <label className="text-xs font-bold text-slate-700 block">Supplier</label>
+                                    <div className="relative">
                                       <select 
-                                        className="w-full bg-slate-50 border-2 border-slate-300 h-10 px-3 text-xs sm:text-sm font-bold text-indigo-700 rounded focus:border-indigo-600 focus:bg-white focus:ring-2 focus:ring-indigo-100 outline-none appearance-none cursor-pointer transition-all pr-8 uppercase tracking-wider shadow-sm"
+                                        className="w-full bg-slate-50 border-2 border-slate-300 h-10 px-3 text-xs sm:text-sm font-bold text-slate-900 rounded-sm focus:border-indigo-600 focus:bg-white outline-none appearance-none cursor-pointer transition-colors pr-8 uppercase"
                                         value={draft.kodeSupplier}
                                         onChange={(e) => handleUpdateDraftDS(draft.id, "kodeSupplier", e.target.value)}
                                       >
-                                        <option value="" className="text-slate-400">PILIH...</option>
+                                        <option value="" className="text-slate-400">Pilih supplier...</option>
                                         {DROPSHIP_SUPPLIERS.map(s => (
                                           <option key={s} value={s}>{s}</option>
                                         ))}
                                       </select>
-                                      <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-indigo-600 pointer-events-none" />
+                                      <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-500 pointer-events-none" />
                                     </div>
                                   </div>
 
-                                  <div className="space-y-1.5">
-                                    <label className="text-xs font-bold text-slate-700 uppercase tracking-tight block">Tgl Order</label>
+                                  <div className="space-y-1">
+                                    <label className="text-xs font-bold text-slate-700 block">Tgl Order</label>
                                     <input 
                                       type="text" 
                                       placeholder="DD/MM/YYYY" 
-                                      className="w-full bg-white border-2 border-slate-300 h-10 px-3 text-xs sm:text-sm font-semibold text-slate-900 rounded focus:border-indigo-600 focus:ring-2 focus:ring-indigo-100 outline-none shadow-sm transition-all" 
+                                      className="w-full bg-white border-2 border-slate-300 h-10 px-3 text-xs sm:text-sm font-semibold text-slate-900 rounded-sm focus:border-indigo-600 outline-none transition-colors" 
                                       value={draft.tanggalOrder} 
                                       onChange={(e) => handleUpdateDraftDS(draft.id, "tanggalOrder", e.target.value)} 
                                     />
                                   </div>
 
-                                  <div className="space-y-1.5">
-                                    <label className="text-xs font-bold text-slate-700 uppercase tracking-tight block">Channel</label>
+                                  <div className="space-y-1">
+                                    <label className="text-xs font-bold text-slate-700 block">Channel</label>
                                     <input 
                                       type="text" 
                                       placeholder="Shopee / WA / IG" 
-                                      className="w-full bg-white border-2 border-slate-300 h-10 px-3 text-xs sm:text-sm font-semibold text-slate-900 rounded focus:border-indigo-600 focus:ring-2 focus:ring-indigo-100 outline-none shadow-sm transition-all" 
+                                      className="w-full bg-white border-2 border-slate-300 h-10 px-3 text-xs sm:text-sm font-semibold text-slate-900 rounded-sm focus:border-indigo-600 outline-none transition-colors" 
                                       value={draft.channel} 
                                       onChange={(e) => handleUpdateDraftDS(draft.id, "channel", e.target.value)} 
                                     />
@@ -5239,22 +5627,22 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                                 
                                 {/* Row 2: No Pesanan, No Resi */}
                                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                                  <div className="space-y-1.5">
-                                    <label className="text-xs font-bold text-slate-700 uppercase tracking-tight block">No Pesanan</label>
+                                  <div className="space-y-1">
+                                    <label className="text-xs font-bold text-slate-700 block">No Pesanan</label>
                                     <input 
                                       type="text" 
-                                      placeholder="Contoh: 260826XXXXX" 
-                                      className="w-full bg-white border-2 border-slate-300 h-10 px-3 text-xs sm:text-sm font-mono font-semibold text-slate-900 rounded focus:border-indigo-600 focus:ring-2 focus:ring-indigo-100 outline-none shadow-sm transition-all" 
+                                      placeholder="Masukkan No. Pesanan" 
+                                      className="w-full bg-white border-2 border-slate-300 h-10 px-3 text-xs sm:text-sm font-mono font-semibold text-slate-900 rounded-sm focus:border-indigo-600 outline-none transition-colors" 
                                       value={draft.noPesanan} 
                                       onChange={(e) => handleUpdateDraftDS(draft.id, "noPesanan", e.target.value)} 
                                     />
                                   </div>
-                                  <div className="space-y-1.5">
-                                    <label className="text-xs font-bold text-slate-700 uppercase tracking-tight block">No Resi</label>
+                                  <div className="space-y-1">
+                                    <label className="text-xs font-bold text-slate-700 block">No Resi</label>
                                     <input 
                                       type="text" 
-                                      placeholder="Contoh: JP123456789" 
-                                      className="w-full bg-white border-2 border-slate-300 h-10 px-3 text-xs sm:text-sm font-mono font-semibold text-slate-900 rounded focus:border-indigo-600 focus:ring-2 focus:ring-indigo-100 outline-none shadow-sm transition-all" 
+                                      placeholder="Masukkan No. Resi" 
+                                      className="w-full bg-white border-2 border-slate-300 h-10 px-3 text-xs sm:text-sm font-mono font-semibold text-slate-900 rounded-sm focus:border-indigo-600 outline-none transition-colors" 
                                       value={draft.noResi} 
                                       onChange={(e) => handleUpdateDraftDS(draft.id, "noResi", e.target.value)} 
                                     />
@@ -5263,82 +5651,359 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
 
                                 {/* Row 3: Data Pelanggan */}
                                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                                  <div className="space-y-1.5">
-                                    <label className="text-xs font-bold text-slate-700 uppercase tracking-tight flex items-center gap-1.5">
-                                      <FileText className="w-3.5 h-3.5 text-indigo-600" /> Nama Pelanggan
+                                  <div className="space-y-1">
+                                    <label className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
+                                      <FileText className="w-3.5 h-3.5 text-slate-500" /> Nama Pelanggan
                                     </label>
                                     <input 
                                       type="text" 
-                                      placeholder="Nama Pembeli" 
-                                      className="w-full bg-white border-2 border-slate-300 h-10 px-3 text-xs sm:text-sm font-semibold text-slate-900 rounded focus:border-indigo-600 focus:ring-2 focus:ring-indigo-100 outline-none shadow-sm transition-all" 
+                                      placeholder="Nama pembeli" 
+                                      className="w-full bg-white border-2 border-slate-300 h-10 px-3 text-xs sm:text-sm font-semibold text-slate-900 rounded-sm focus:border-indigo-600 outline-none transition-colors" 
                                       value={draft.namaPelanggan} 
                                       onChange={(e) => handleUpdateDraftDS(draft.id, "namaPelanggan", e.target.value)} 
                                     />
                                   </div>
-                                  <div className="space-y-1.5">
-                                    <label className="text-xs font-bold text-slate-700 uppercase tracking-tight block">
+                                  <div className="space-y-1">
+                                    <label className="text-xs font-bold text-slate-700 block">
                                       Alamat Pengiriman
                                     </label>
                                     <input 
                                       type="text" 
-                                      placeholder="Alamat / Kota / Ekspedisi" 
-                                      className="w-full bg-white border-2 border-slate-300 h-10 px-3 text-xs sm:text-sm font-semibold text-slate-900 rounded focus:border-indigo-600 focus:ring-2 focus:ring-indigo-100 outline-none shadow-sm transition-all" 
+                                      placeholder="Alamat lengkap pengiriman" 
+                                      className="w-full bg-white border-2 border-slate-300 h-10 px-3 text-xs sm:text-sm font-semibold text-slate-900 rounded-sm focus:border-indigo-600 outline-none transition-colors" 
                                       value={draft.alamatPelanggan} 
                                       onChange={(e) => handleUpdateDraftDS(draft.id, "alamatPelanggan", e.target.value)} 
                                     />
                                   </div>
                                 </div>
 
-                                {/* Row 4: Nama Produk DS */}
+                                {/* Row 4: Nama Produk DS + Interactive Detection Badge */}
                                 <div className="space-y-1.5">
-                                  <label className="text-xs font-bold text-indigo-900 uppercase tracking-tight flex items-center gap-1.5">
-                                    <Package className="w-3.5 h-3.5 text-indigo-600" /> Nama & Variasi Produk DS
-                                  </label>
+                                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                    <label className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                                      <Package className="w-3.5 h-3.5 text-slate-600" /> Nama &amp; Variasi Produk DS
+                                    </label>
+                                    {displayGroups.length > 0 ? (
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <button
+                                          type="button"
+                                          onClick={() => handleOpenDetectionEditor(draft, smartHppAnalysis, qtyNum)}
+                                          className={`min-h-[36px] sm:min-h-0 text-[11px] font-bold px-2.5 py-1 sm:px-2 sm:py-0.5 rounded-sm border flex items-center gap-1 flex-wrap cursor-pointer transition-colors text-left ${
+                                            isHppSynced
+                                              ? hasManualOverride
+                                                ? "bg-indigo-50 text-indigo-800 border-indigo-300 hover:bg-indigo-100"
+                                                : "bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100"
+                                              : "bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100"
+                                          }`}
+                                          title={`Klik untuk edit deteksi (${displayGroups.length} produk): ${displayGroups
+                                            .map((g) => `${g.namaProduk}${g.qty > 1 ? ` ×${g.qty}` : ""} (Rp ${g.subtotal.toLocaleString("id-ID")})`)
+                                            .join(" + ")} = Total HPP Rp ${expectedTotalHpp.toLocaleString("id-ID")}${
+                                            !hasManualOverride && smartHppAnalysis && smartHppAnalysis.unmatchedSegments.length > 0
+                                              ? ` | Belum ada di daftar: ${smartHppAnalysis.unmatchedSegments.join(", ")}`
+                                              : ""
+                                          }`}
+                                        >
+                                          <Tag className="w-3 h-3 shrink-0" />
+                                          {displayGroups.length === 1 &&
+                                          displayGroups[0].qty <= 1 &&
+                                          !hasManualOverride ? (
+                                            <span>
+                                              {displayGroups[0].namaProduk}: Rp{" "}
+                                              {expectedTotalHpp.toLocaleString("id-ID")}
+                                            </span>
+                                          ) : (
+                                            <span>
+                                              {displayGroups
+                                                .slice(0, 2)
+                                                .map(
+                                                  (g) =>
+                                                    `${g.namaProduk}${g.qty > 1 ? ` ×${g.qty}` : ""} (${g.subtotal.toLocaleString("id-ID")})`
+                                                )
+                                                .join(" + ")}
+                                              {displayGroups.length > 2 &&
+                                                ` + ${displayGroups.length - 2} lainnya`}
+                                              {` • Total HPP: Rp ${expectedTotalHpp.toLocaleString("id-ID")}`}
+                                              {hasManualOverride && " (Manual)"}
+                                              {!hasManualOverride &&
+                                                smartHppAnalysis &&
+                                                smartHppAnalysis.unmatchedSegments.length > 0 &&
+                                                ` (${smartHppAnalysis.unmatchedSegments.length} blm ada)`}
+                                            </span>
+                                          )}
+                                          <Pencil className="w-2.5 h-2.5 shrink-0 opacity-75 ml-0.5" />
+                                        </button>
+                                        {!isHppSynced && (
+                                          <button
+                                            type="button"
+                                            onClick={() => handleUpdateDraftDS(draft.id, "hpp", recommendedInputHpp)}
+                                            className="min-h-[36px] sm:min-h-0 text-[11px] font-bold px-3 py-1 sm:px-2 sm:py-0.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-sm cursor-pointer"
+                                          >
+                                            Pakai
+                                          </button>
+                                        )}
+                                      </div>
+                                    ) : draft.namaProduk.trim() ? (
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <button
+                                          type="button"
+                                          onClick={() => handleOpenDetectionEditor(draft, null, qtyNum)}
+                                          className="min-h-[36px] sm:min-h-0 text-[11px] font-bold px-2.5 py-1 sm:px-2 sm:py-0.5 rounded-sm border bg-slate-100 text-slate-700 border-slate-300 hover:bg-slate-200 hover:border-slate-400 flex items-center gap-1 cursor-pointer transition-colors"
+                                          title="Klik untuk pilih produk atau isi rincian HPP secara manual"
+                                        >
+                                          <Tag className="w-3 h-3 shrink-0 text-amber-700" />
+                                          <span>Belum terdeteksi • Edit HPP</span>
+                                          <Pencil className="w-2.5 h-2.5 shrink-0 opacity-75 ml-0.5" />
+                                        </button>
+                                      </div>
+                                    ) : null}
+                                  </div>
+                                  {isEditingThisDetection && (
+                                    <div className="p-2.5 bg-slate-50 border-2 border-slate-900 rounded-sm space-y-2">
+                                      <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <span className="text-[11px] font-bold text-slate-900 flex items-center gap-1.5">
+                                          <Pencil className="w-3 h-3 text-indigo-600" /> Edit Deteksi Multi-Produk
+                                        </span>
+                                        <div className="flex items-center gap-2">
+                                          <button
+                                            type="button"
+                                            onClick={() => setIsDsHppModalOpen(true)}
+                                            className="text-[11px] font-semibold text-indigo-600 hover:text-indigo-800 underline cursor-pointer"
+                                          >
+                                            Kelola Daftar HPP
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => setEditingDetectionDraftId(null)}
+                                            className="p-0.5 text-slate-500 hover:text-slate-900 cursor-pointer"
+                                            title="Tutup editor"
+                                            aria-label="Tutup editor deteksi produk"
+                                          >
+                                            <X className="w-3.5 h-3.5" />
+                                          </button>
+                                        </div>
+                                      </div>
+
+                                      <div className="space-y-1.5 max-h-56 overflow-y-auto pr-0.5">
+                                        {editingDetectionItems.map((detItem, detIdx) => {
+                                          const subVal = Math.round(
+                                            (Number(detItem.hargaBeli) || 0) * Math.max(1, Number(detItem.qty) || 1)
+                                          );
+                                          return (
+                                            <div
+                                              key={detItem.id}
+                                              className="grid grid-cols-12 gap-1.5 items-center bg-white p-1.5 border border-slate-300 rounded-sm"
+                                            >
+                                              <div className="col-span-12 sm:col-span-5 space-y-1">
+                                                <select
+                                                  className="w-full h-7 px-1.5 text-[11px] font-bold bg-slate-50 border border-slate-300 rounded-sm text-slate-900 outline-none focus:border-indigo-600"
+                                                  value={detItem.catalogId || ""}
+                                                  onChange={(e) => {
+                                                    const selId = e.target.value;
+                                                    const found = dsHppCatalog.find((c) => c.id === selId);
+                                                    setEditingDetectionItems((prev) =>
+                                                      prev.map((row, rIdx) =>
+                                                        rIdx !== detIdx
+                                                          ? row
+                                                          : found
+                                                            ? {
+                                                                ...row,
+                                                                catalogId: found.id,
+                                                                namaProduk: found.namaProduk,
+                                                                hargaBeli: found.hargaBeli,
+                                                              }
+                                                            : {
+                                                                ...row,
+                                                                catalogId: "",
+                                                              }
+                                                      )
+                                                    );
+                                                  }}
+                                                >
+                                                  <option value="">-- Custom / Ketik Manual --</option>
+                                                  {sortedDsHppCatalog.map((c) => (
+                                                    <option key={c.id} value={c.id}>
+                                                      {c.namaProduk} (Rp {c.hargaBeli.toLocaleString("id-ID")})
+                                                    </option>
+                                                  ))}
+                                                </select>
+                                                {!detItem.catalogId && (
+                                                  <input
+                                                    type="text"
+                                                    placeholder="Nama produk custom..."
+                                                    className="w-full h-7 px-2 text-[11px] font-semibold bg-white border border-slate-300 rounded-sm text-slate-900 outline-none focus:border-indigo-600"
+                                                    value={detItem.namaProduk}
+                                                    onChange={(e) =>
+                                                      setEditingDetectionItems((prev) =>
+                                                        prev.map((row, rIdx) =>
+                                                          rIdx === detIdx ? { ...row, namaProduk: e.target.value } : row
+                                                        )
+                                                      )
+                                                    }
+                                                  />
+                                                )}
+                                              </div>
+                                              <div className="col-span-3 sm:col-span-2">
+                                                <input
+                                                  type="number"
+                                                  min={1}
+                                                  title="Qty item"
+                                                  placeholder="Qty"
+                                                  className="w-full h-7 px-1.5 text-[11px] font-bold text-center bg-slate-50 border border-slate-300 rounded-sm text-slate-900 outline-none focus:border-indigo-600"
+                                                  value={detItem.qty || ""}
+                                                  onChange={(e) =>
+                                                    setEditingDetectionItems((prev) =>
+                                                      prev.map((row, rIdx) =>
+                                                        rIdx === detIdx
+                                                          ? { ...row, qty: Math.max(1, Number(e.target.value) || 1) }
+                                                          : row
+                                                      )
+                                                    )
+                                                  }
+                                                />
+                                              </div>
+                                              <div className="col-span-5 sm:col-span-2">
+                                                <input
+                                                  type="number"
+                                                  min={0}
+                                                  title="HPP Satuan (Rp)"
+                                                  placeholder="HPP"
+                                                  className="w-full h-7 px-1.5 text-[11px] font-mono tabular-nums font-bold text-right bg-white border border-slate-300 rounded-sm text-slate-900 outline-none focus:border-indigo-600"
+                                                  value={detItem.hargaBeli || ""}
+                                                  onChange={(e) =>
+                                                    setEditingDetectionItems((prev) =>
+                                                      prev.map((row, rIdx) =>
+                                                        rIdx === detIdx
+                                                          ? { ...row, hargaBeli: Math.max(0, Number(e.target.value) || 0) }
+                                                          : row
+                                                      )
+                                                    )
+                                                  }
+                                                />
+                                              </div>
+                                              <div className="col-span-3 sm:col-span-2 text-right text-[11px] font-mono tabular-nums font-bold text-slate-800 truncate" title={`Rp ${subVal.toLocaleString("id-ID")}`}>
+                                                Rp {subVal.toLocaleString("id-ID")}
+                                              </div>
+                                              <div className="col-span-1 flex justify-end">
+                                                <button
+                                                  type="button"
+                                                  onClick={() =>
+                                                    setEditingDetectionItems((prev) =>
+                                                      prev.filter((_, rIdx) => rIdx !== detIdx)
+                                                    )
+                                                  }
+                                                  className="p-1 text-slate-500 hover:text-rose-600 cursor-pointer"
+                                                  title="Hapus produk ini"
+                                                  aria-label="Hapus produk ini"
+                                                >
+                                                  <Trash2 className="w-3.5 h-3.5" />
+                                                </button>
+                                              </div>
+                                            </div>
+                                          );
+                                        })}
+                                      </div>
+
+                                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-slate-200">
+                                        <div className="flex flex-wrap items-center gap-1.5">
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setEditingDetectionItems((prev) => [
+                                                ...prev,
+                                                {
+                                                  id: `det-${Date.now()}-${prev.length}-${Math.random().toString(36).slice(2, 6)}`,
+                                                  catalogId: "",
+                                                  namaProduk: "",
+                                                  qty: 1,
+                                                  hargaBeli: 0,
+                                                },
+                                              ])
+                                            }
+                                            className="px-2 py-1 text-[11px] font-bold bg-white border border-slate-300 hover:border-slate-900 text-slate-800 rounded-sm flex items-center gap-1 cursor-pointer"
+                                          >
+                                            <Plus className="w-3 h-3 text-indigo-600" /> Tambah Produk
+                                          </button>
+                                          {hasManualOverride && (
+                                            <button
+                                              type="button"
+                                              onClick={() => handleResetDetectionToAuto(draft.id)}
+                                              className="px-2 py-1 text-[11px] font-semibold bg-white border border-slate-300 hover:border-slate-900 text-slate-700 rounded-sm flex items-center gap-1 cursor-pointer"
+                                              title="Kembalikan ke deteksi otomatis dari teks Nama Produk"
+                                            >
+                                              <RefreshCcw className="w-3 h-3" /> Deteksi Auto
+                                            </button>
+                                          )}
+                                        </div>
+                                        <div className="flex items-center gap-2 ml-auto">
+                                          <span className="text-xs font-bold text-slate-900 font-mono tabular-nums">
+                                            Total: Rp{" "}
+                                            {editingDetectionItems
+                                              .reduce(
+                                                (sum, it) =>
+                                                  sum +
+                                                  Math.round(
+                                                    (Number(it.hargaBeli) || 0) * Math.max(1, Number(it.qty) || 1)
+                                                  ),
+                                                0
+                                              )
+                                              .toLocaleString("id-ID")}
+                                          </span>
+                                          <button
+                                            type="button"
+                                            onClick={() => handleApplyDetectionItems(draft.id)}
+                                            className="px-2.5 py-1 text-[11px] font-bold bg-indigo-600 hover:bg-indigo-700 text-white rounded-sm flex items-center gap-1 cursor-pointer"
+                                          >
+                                            <Check className="w-3 h-3" /> Terapkan
+                                          </button>
+                                        </div>
+                                      </div>
+                                    </div>
+                                  )}
                                   <textarea 
                                     rows={2}
-                                    placeholder="Contoh: New Look Grey -2.00 (x1)"
-                                    className="w-full bg-indigo-50/70 border-2 border-indigo-200 py-2 px-3 text-xs sm:text-sm font-bold text-indigo-950 rounded focus:border-indigo-600 focus:bg-white focus:ring-2 focus:ring-indigo-100 outline-none resize-none shadow-sm transition-all" 
+                                    placeholder="Tulis nama & variasi produk, pisahkan baris jika > 1 produk"
+                                    className="w-full bg-white border-2 border-slate-300 py-2 px-3 text-xs sm:text-sm font-semibold text-slate-900 rounded-sm focus:border-indigo-600 outline-none resize-none transition-colors" 
                                     value={draft.namaProduk} 
                                     onChange={(e) => handleUpdateDraftDS(draft.id, "namaProduk", e.target.value)} 
                                   />
                                 </div>
 
-                                {/* Row 5: Financial Metrics (4 Kolom) */}
+                                {/* Row 5: Financial Metrics (4 Kolom, Flat Inputs) */}
                                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1">
-                                  <div className="space-y-1.5">
-                                    <label className="text-xs font-bold text-slate-700 uppercase tracking-tight block">Qty (Pasang)</label>
+                                  <div className="space-y-1">
+                                    <label className="text-xs font-bold text-slate-700 block">Qty</label>
                                     <input 
                                       type="number" 
-                                      className="w-full bg-slate-100 border-2 border-slate-300 h-10 px-3 text-xs sm:text-sm font-black text-center text-slate-900 rounded focus:border-indigo-600 focus:ring-2 focus:ring-indigo-100 outline-none shadow-sm transition-all" 
+                                      className="w-full bg-slate-50 border-2 border-slate-300 h-10 px-3 text-xs sm:text-sm font-bold text-center text-slate-900 rounded-sm focus:border-indigo-600 focus:bg-white outline-none transition-colors tabular-nums" 
                                       value={draft.qty} 
                                       onChange={(e) => handleUpdateDraftDS(draft.id, "qty", e.target.value === "" ? "" : Number(e.target.value))} 
                                     />
                                   </div>
-                                  <div className="space-y-1.5">
-                                    <label className="text-xs font-bold text-slate-700 uppercase tracking-tight block">HPP / Modal (Rp)</label>
+                                  <div className="space-y-1">
+                                    <label className="text-xs font-bold text-slate-700 block">HPP / Qty (Rp)</label>
                                     <input 
                                       type="number" 
-                                      className="w-full bg-white border-2 border-slate-300 h-10 px-3 text-xs sm:text-sm font-mono font-bold text-right text-slate-900 rounded focus:border-indigo-600 focus:ring-2 focus:ring-indigo-100 outline-none shadow-sm transition-all" 
+                                      className="w-full bg-white border-2 border-slate-300 h-10 px-3 text-xs sm:text-sm font-mono tabular-nums font-bold text-right text-slate-900 rounded-sm focus:border-indigo-600 outline-none transition-colors" 
                                       value={draft.hpp || ""} 
                                       placeholder="0"
                                       onChange={(e) => handleUpdateDraftDS(draft.id, "hpp", Number(e.target.value))} 
                                     />
                                   </div>
-                                  <div className="space-y-1.5">
-                                    <label className="text-xs font-bold text-slate-700 uppercase tracking-tight block">Ongkir Cust (Rp)</label>
+                                  <div className="space-y-1">
+                                    <label className="text-xs font-bold text-slate-700 block">Ongkir Cust (Rp)</label>
                                     <input 
                                       type="number" 
-                                      className="w-full bg-white border-2 border-slate-300 h-10 px-3 text-xs sm:text-sm font-mono font-bold text-right text-slate-900 rounded focus:border-indigo-600 focus:ring-2 focus:ring-indigo-100 outline-none shadow-sm transition-all" 
+                                      className="w-full bg-white border-2 border-slate-300 h-10 px-3 text-xs sm:text-sm font-mono tabular-nums font-bold text-right text-slate-900 rounded-sm focus:border-indigo-600 outline-none transition-colors" 
                                       value={draft.ongkosKirim || ""} 
                                       placeholder="0"
                                       onChange={(e) => handleUpdateDraftDS(draft.id, "ongkosKirim", Number(e.target.value))} 
                                     />
                                   </div>
-                                  <div className="space-y-1.5">
-                                    <label className="text-xs font-bold text-indigo-700 uppercase tracking-tight block">Total Jual (Net)</label>
+                                  <div className="space-y-1">
+                                    <label className="text-xs font-bold text-indigo-700 block">Total Jual (Net)</label>
                                     <input 
                                       type="number" 
-                                      className="w-full bg-indigo-50/80 border-2 border-indigo-300 h-10 px-3 text-xs sm:text-sm font-mono font-black text-right text-indigo-900 rounded focus:border-indigo-600 focus:ring-2 focus:ring-indigo-100 outline-none shadow-sm transition-all" 
+                                      className="w-full bg-white border-2 border-indigo-400 h-10 px-3 text-xs sm:text-sm font-mono tabular-nums font-black text-right text-indigo-900 rounded-sm focus:border-indigo-600 outline-none transition-colors" 
                                       value={draft.totalPenjualan || ""} 
                                       placeholder="0"
                                       onChange={(e) => handleUpdateDraftDS(draft.id, "totalPenjualan", Number(e.target.value))} 
@@ -5348,10 +6013,50 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                               </div>
                             </div>
 
-                            {/* Card Footer: Laba Kalkulasi */}
-                            <div className="px-4 py-3 flex justify-between items-center border-t-2 border-slate-200 bg-slate-50">
-                              <span className="text-xs font-black text-slate-600 uppercase tracking-wider">Estimasi Laba DS</span>
-                              <div className={`px-3.5 py-1 border-2 font-mono text-xs sm:text-sm font-black shadow-[2px_2px_0px_0px_#0f172a] ${autoLaba >= 0 ? "bg-emerald-50 border-emerald-800 text-emerald-950" : "bg-rose-50 border-rose-800 text-rose-950"}`}>
+                            {/* Card Footer: Ringkasan Total HPP, Persentase Laba thd HPP, Estimasi Laba DS */}
+                            <div className="px-4 py-3 flex flex-wrap justify-between items-center gap-2 border-t-2 border-slate-200 bg-slate-50">
+                              <div className="flex flex-col gap-0.5">
+                                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                                  <span className="text-xs font-bold text-slate-800">Estimasi Laba DS</span>
+                                  <span className="text-[11px] font-semibold text-slate-500 font-mono tabular-nums">
+                                    Total HPP: Rp {totalHppCard.toLocaleString("id-ID")}
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-1.5">
+                                  <span className="text-[11px] font-semibold text-slate-600">
+                                    Laba thd HPP:{" "}
+                                    <span
+                                      className={`font-mono tabular-nums font-black ${
+                                        pctLabaCard === null
+                                          ? "text-slate-400"
+                                          : pctLabaCard < 0
+                                          ? "text-rose-700"
+                                          : pctLabaCard < 25
+                                          ? "text-amber-700"
+                                          : "text-emerald-700"
+                                      }`}
+                                    >
+                                      {pctLabaCard !== null
+                                        ? `${pctLabaCard > 0 ? "+" : ""}${pctLabaCard.toFixed(1)}%`
+                                        : "-"}
+                                    </span>
+                                  </span>
+                                  {pctLabaCard !== null && (
+                                    <span
+                                      className={`text-[10px] font-bold px-1.5 py-0.5 rounded-sm ${
+                                        pctLabaCard < 0
+                                          ? "bg-rose-600 text-white"
+                                          : pctLabaCard < 25
+                                          ? "bg-amber-300 text-slate-950"
+                                          : "bg-emerald-600 text-white"
+                                      }`}
+                                    >
+                                      {pctLabaCard < 0 ? "Rugi" : pctLabaCard < 25 ? "Tipis" : "Sehat"}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                              <div className={`px-3 py-1 border-2 font-mono tabular-nums text-xs sm:text-sm font-black rounded-sm ${autoLaba >= 0 ? "bg-emerald-50 border-emerald-700 text-emerald-950" : "bg-rose-50 border-rose-700 text-rose-950"}`}>
                                 Rp {autoLaba.toLocaleString("id-ID")}
                               </div>
                             </div>
@@ -5902,18 +6607,19 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
 
           {/* INVENTORY TAB */}
           {activeTab === "stok_barang" && (
-            <section className="col-span-12 min-h-[500px] pt-8 min-w-0">
-              <div className="bg-white border-2 border-slate-900 flex flex-col min-h-[500px] overflow-hidden shadow-[8px_8px_0px_0px_#0f172a]">
-                <div className="p-6 border-b-2 border-slate-900 flex flex-col lg:flex-row lg:items-center justify-between gap-4 shrink-0 bg-slate-50">
-                  <h2 className="text-xl font-black text-slate-900 flex items-center gap-2 uppercase tracking-widest">
-                    <Package className="w-6 h-6 border-2 border-slate-900 bg-indigo-100 p-0.5 shadow-[2px_2px_0px_0px_#0f172a]" />
-                    Data Stok & Barang
+            <section className="md:col-span-12 min-h-[500px] pt-1 md:pt-8 min-w-0">
+              <div className="bg-white border-2 border-slate-900 flex flex-col min-h-[500px] overflow-hidden shadow-[4px_4px_0px_0px_#0f172a] md:shadow-[8px_8px_0px_0px_#0f172a]">
+                <div className="p-4 md:p-6 border-b-2 border-slate-900 flex flex-col lg:flex-row lg:items-center justify-between gap-3 md:gap-4 shrink-0 bg-slate-50">
+                  <h2 className="text-base sm:text-xl font-black text-slate-900 flex items-center gap-2 uppercase tracking-wider md:tracking-widest">
+                    <Package className="w-6 h-6 border-2 border-slate-900 bg-indigo-100 p-0.5 shadow-[2px_2px_0px_0px_#0f172a] shrink-0" />
+                    Data Stok &amp; Barang
                   </h2>
-                  <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-3 w-full lg:w-auto">
+                  <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2.5 md:gap-3 w-full lg:w-auto">
                     {selectedProductIds.length > 0 && (
                       <button
+                        type="button"
                         onClick={() => setIsMultiDeleteModalOpen(true)}
-                        className="h-10 px-4 bg-rose-600 hover:bg-rose-700 text-white font-black uppercase tracking-widest text-xs border-2 border-slate-900 shadow-[4px_4px_0px_0px_#0f172a] hover:translate-y-[2px] hover:translate-x-[2px] hover:shadow-[2px_2px_0px_0px_#0f172a] active:translate-y-[4px] active:translate-x-[4px] active:shadow-none transition-all flex items-center justify-center gap-2"
+                        className="min-h-[44px] md:min-h-0 md:h-10 px-4 bg-rose-600 hover:bg-rose-700 text-white font-black uppercase tracking-wider text-xs border-2 border-slate-900 shadow-[3px_3px_0px_0px_#0f172a] md:shadow-[4px_4px_0px_0px_#0f172a] active:translate-y-[2px] active:shadow-none transition-all flex items-center justify-center gap-2 cursor-pointer"
                       >
                         <Trash2 className="w-4 h-4 shrink-0" /> HAPUS TERPILIH ({selectedProductIds.length})
                       </button>
@@ -5925,21 +6631,24 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                         placeholder="CARI KODE / NAMA..."
                         value={localSearchInventory}
                         onChange={(e) => setLocalSearchInventory(e.target.value)}
-                        className="pl-10 pr-8 py-2 w-full h-10 bg-white border-2 border-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 text-xs font-bold uppercase tracking-widest shadow-[2px_2px_0px_0px_#0f172a]"
+                        className="pl-10 pr-10 py-2 w-full h-11 md:h-10 bg-white border-2 border-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 text-xs font-bold uppercase tracking-wider shadow-[2px_2px_0px_0px_#0f172a]"
                       />
                       {localSearchInventory && (
                         <button
+                          type="button"
                           onClick={() => {
                             setLocalSearchInventory("");
                             setSearchInventory("");
                           }}
-                          className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-900"
+                          aria-label="Hapus pencarian stok"
+                          className="absolute right-1.5 top-1/2 -translate-y-1/2 min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-400 hover:text-slate-900 cursor-pointer"
                         >
                           <X className="w-4 h-4" />
                         </button>
                       )}
                     </div>
                     <button
+                      type="button"
                       onClick={() => {
                         const text = sortedAndFilteredProducts
                           .map((p) => `${p.stokSaatIni}\t${p.kodeBarang}`)
@@ -5947,25 +6656,27 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                         setExportStockText(text);
                         setIsExportStockModalOpen(true);
                       }}
-                      className="h-10 px-4 bg-emerald-600 hover:bg-emerald-700 text-white font-black uppercase tracking-widest text-xs border-2 border-slate-900 shadow-[4px_4px_0px_0px_#0f172a] hover:translate-y-[2px] hover:translate-x-[2px] hover:shadow-[2px_2px_0px_0px_#0f172a] active:translate-y-[4px] active:translate-x-[4px] active:shadow-none transition-all flex items-center justify-center gap-2 w-full lg:w-auto"
+                      className="min-h-[44px] md:min-h-0 md:h-10 px-4 bg-emerald-600 hover:bg-emerald-700 text-white font-black uppercase tracking-wider text-xs border-2 border-slate-900 shadow-[3px_3px_0px_0px_#0f172a] md:shadow-[4px_4px_0px_0px_#0f172a] active:translate-y-[2px] active:shadow-none transition-all flex items-center justify-center gap-2 w-full sm:w-auto cursor-pointer"
                     >
                       <Download className="w-4 h-4 shrink-0" /> EXPORT STOK TEXT
                     </button>
                     <button
+                      type="button"
                       onClick={() => {
                         setIsSupplierExportModalOpen(true);
                       }}
-                      className="h-10 px-4 bg-violet-600 hover:bg-violet-700 text-white font-black uppercase tracking-widest text-xs border-2 border-slate-900 shadow-[4px_4px_0px_0px_#0f172a] hover:translate-y-[2px] hover:translate-x-[2px] hover:shadow-[2px_2px_0px_0px_#0f172a] active:translate-y-[4px] active:translate-x-[4px] active:shadow-none transition-all flex items-center justify-center gap-2 w-full lg:w-auto"
+                      className="min-h-[44px] md:min-h-0 md:h-10 px-4 bg-violet-600 hover:bg-violet-700 text-white font-black uppercase tracking-wider text-xs border-2 border-slate-900 shadow-[3px_3px_0px_0px_#0f172a] md:shadow-[4px_4px_0px_0px_#0f172a] active:translate-y-[2px] active:shadow-none transition-all flex items-center justify-center gap-2 w-full sm:w-auto cursor-pointer"
                     >
                       <Sparkles className="w-4 h-4 shrink-0" /> EXPORT CUSTOM SUPPLIER
                     </button>
                     <button
+                      type="button"
                       onClick={() => {
                         setEditProductId(null);
                         handleCancelEdit();
                         setIsProductModalOpen(true);
                       }}
-                      className="h-10 px-4 bg-indigo-600 hover:bg-indigo-700 text-white font-black uppercase tracking-widest text-xs border-2 border-slate-900 shadow-[4px_4px_0px_0px_#0f172a] hover:translate-y-[2px] hover:translate-x-[2px] hover:shadow-[2px_2px_0px_0px_#0f172a] active:translate-y-[4px] active:translate-x-[4px] active:shadow-none transition-all flex items-center justify-center gap-2 w-full lg:w-auto"
+                      className="min-h-[44px] md:min-h-0 md:h-10 px-4 bg-indigo-600 hover:bg-indigo-700 text-white font-black uppercase tracking-wider text-xs border-2 border-slate-900 shadow-[3px_3px_0px_0px_#0f172a] md:shadow-[4px_4px_0px_0px_#0f172a] active:translate-y-[2px] active:shadow-none transition-all flex items-center justify-center gap-2 w-full sm:w-auto cursor-pointer"
                     >
                       <Plus className="w-4 h-4 shrink-0" /> TAMBAH BARANG
                     </button>
@@ -5973,7 +6684,7 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                 </div>
 
                 {/* Advanced Filter Panel */}
-                <div className="p-6 bg-slate-50 border-b-2 border-slate-900 grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4 text-xs font-bold leading-relaxed shrink-0">
+                <div className="p-4 md:p-6 bg-slate-50 border-b-2 border-slate-900 grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3 md:gap-4 text-xs font-bold leading-relaxed shrink-0">
                   {/* Kondisi */}
                   <div className="space-y-1">
                     <label className="block text-[10px] font-black text-slate-500 uppercase tracking-widest leading-none mb-1">
@@ -6163,7 +6874,8 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                   className="flex-1 overflow-x-auto overflow-y-auto min-w-0 max-h-[600px] relative scrollbar-thin"
                   onScroll={handleInventoryScroll}
                 >
-                  <table className="w-full text-left whitespace-nowrap min-w-[1200px] border-collapse table-auto">
+                  {/* Desktop Table View */}
+                  <table className="hidden md:table w-full text-left whitespace-nowrap min-w-[1200px] border-collapse table-auto">
                     <thead className="bg-slate-900 text-white sticky top-0 z-10 text-xs uppercase tracking-widest font-black">
                       <tr>
                         <th className="px-4 py-4 border-r border-slate-700 w-12 text-center bg-slate-850">
@@ -6389,20 +7101,123 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                       )}
                     </tbody>
                   </table>
+
+                  {/* Mobile Card View (Stok Barang) */}
+                  <div className="block md:hidden p-3 space-y-3 bg-slate-50">
+                    {sortedAndFilteredProducts.length === 0 ? (
+                      <div className="p-10 text-center bg-white border-2 border-slate-200 rounded-lg text-xs font-black text-slate-400 uppercase tracking-widest">
+                        Belum ada data barang.
+                      </div>
+                    ) : (
+                      virtualizedProducts.slice.map((p: any) => {
+                        const isLowStock = p.stokSaatIni <= 0;
+                        const isChecked = selectedProductIds.includes(p.id);
+                        return (
+                          <div key={p.id} className="bg-white border-2 border-slate-900 shadow-[3px_3px_0px_0px_#0f172a] overflow-hidden">
+                            <div className="px-3 py-2 bg-slate-50 border-b-2 border-slate-900 flex items-center justify-between gap-2">
+                              <label className="flex items-center gap-2.5 min-h-[36px] cursor-pointer min-w-0">
+                                <input
+                                  type="checkbox"
+                                  checked={isChecked}
+                                  onChange={(e) => {
+                                    if (e.target.checked) {
+                                      setSelectedProductIds((prev) => [...prev, p.id]);
+                                    } else {
+                                      setSelectedProductIds((prev) => prev.filter((id) => id !== p.id));
+                                    }
+                                  }}
+                                  className="w-4 h-4 accent-indigo-600 shrink-0"
+                                />
+                                <span className="text-[11px] font-black font-mono text-slate-900 truncate">
+                                  {p.kodeBarang}
+                                </span>
+                              </label>
+                              <span
+                                className={`px-2 py-0.5 border border-slate-900 text-[11px] font-black font-mono shrink-0 ${
+                                  isLowStock ? "bg-rose-100 text-rose-800" : "bg-indigo-100 text-indigo-900"
+                                }`}
+                              >
+                                Stok: {p.stokSaatIni}
+                              </span>
+                            </div>
+
+                            <div className="p-3 space-y-2.5">
+                              <div className="flex items-start justify-between gap-2">
+                                <h3 className="text-xs font-black text-slate-900 leading-snug">
+                                  {p.namaBarang}
+                                </h3>
+                                {p.color && (
+                                  <span className="px-1.5 py-0.5 bg-slate-900 text-white text-[10px] font-bold uppercase shrink-0">
+                                    {p.color}
+                                  </span>
+                                )}
+                              </div>
+
+                              <div className="grid grid-cols-3 gap-2 text-[11px] bg-slate-50 p-2 border border-slate-200 font-mono">
+                                <div>
+                                  <span className="block text-[9px] font-bold text-slate-500 uppercase">Harga Beli</span>
+                                  <span className="font-black text-slate-900">Rp {(p.hargaBeli || 0).toLocaleString("id-ID")}</span>
+                                </div>
+                                <div>
+                                  <span className="block text-[9px] font-bold text-slate-500 uppercase">Masuk / Awal</span>
+                                  <span className="font-bold text-slate-800">{p.stokBarang} / {p.stokAwal}</span>
+                                </div>
+                                <div>
+                                  <span className="block text-[9px] font-bold text-slate-500 uppercase">Terjual</span>
+                                  <span className="font-bold text-indigo-700">{p.terjual}</span>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center justify-between gap-2 pt-1">
+                                <span className="text-[11px] font-bold text-slate-500 truncate">
+                                  Supplier: <strong className="text-slate-800">{p.supplier || "-"}</strong>
+                                </span>
+                                <div className="flex items-center gap-2 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleEditProduct(p)}
+                                    aria-label={`Edit ${p.namaBarang}`}
+                                    className="min-w-[40px] min-h-[40px] p-2 bg-white border-2 border-slate-900 text-slate-800 hover:bg-indigo-50 flex items-center justify-center cursor-pointer"
+                                  >
+                                    <Pencil className="w-4 h-4" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDuplicateProduct(p)}
+                                    aria-label={`Duplikat ${p.namaBarang}`}
+                                    className="min-w-[40px] min-h-[40px] p-2 bg-white border-2 border-slate-900 text-emerald-700 hover:bg-emerald-50 flex items-center justify-center cursor-pointer"
+                                  >
+                                    <Copy className="w-4 h-4" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setProductToDelete(p)}
+                                    aria-label={`Hapus ${p.namaBarang}`}
+                                    className="min-w-[40px] min-h-[40px] p-2 bg-rose-50 border-2 border-slate-900 text-rose-700 hover:bg-rose-100 flex items-center justify-center cursor-pointer"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
                 </div>
-                <div className="p-4 bg-slate-50 border-t border-slate-100 flex items-center justify-between text-xs font-medium text-slate-500 shrink-0">
+                <div className="p-3 sm:p-4 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs font-medium text-slate-500 shrink-0">
                   <span>
                     Menampilkan {sortedAndFilteredProducts.length} produk
-                    berdasarkan filter
                   </span>
                   <div className="flex gap-2">
-                    <button className="px-2 py-1 border border-slate-200 rounded font-medium bg-white hover:bg-slate-50 text-slate-600">
+                    <button type="button" className="min-h-[38px] px-3 py-1 border border-slate-300 rounded font-bold bg-white hover:bg-slate-50 text-slate-600 cursor-pointer">
                       Prev
                     </button>
-                    <button className="px-2 py-1 border border-slate-200 rounded bg-white font-bold text-slate-900 shadow-sm">
+                    <button type="button" className="min-h-[38px] px-3 py-1 border border-slate-300 rounded bg-white font-bold text-slate-900">
                       1
                     </button>
-                    <button className="px-2 py-1 border border-slate-200 rounded font-medium bg-white hover:bg-slate-50 text-slate-600">
+                    <button type="button" className="min-h-[38px] px-3 py-1 border border-slate-300 rounded font-bold bg-white hover:bg-slate-50 text-slate-600 cursor-pointer">
                       Next
                     </button>
                   </div>
@@ -6418,22 +7233,24 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
 
           {/* Database Penjualan TAB */}
           {activeTab === "database_penjualan" && (
-            <section className="col-span-12 flex flex-col min-h-[500px] min-w-0">
-              <div className="bg-white border-2 border-slate-900 flex flex-col flex-1 overflow-hidden shadow-[8px_8px_0px_0px_#0f172a]">
-                <div className="p-6 border-b-2 border-slate-900 flex flex-col md:flex-row md:items-center justify-between shrink-0 bg-slate-50 gap-4">
-                  <h2 className="text-lg font-black text-slate-900 flex items-center gap-2 uppercase tracking-widest">
+            <section className="md:col-span-12 flex flex-col min-h-[500px] min-w-0">
+              <div className="bg-white border-2 border-slate-900 flex flex-col flex-1 overflow-hidden shadow-[4px_4px_0px_0px_#0f172a] md:shadow-[8px_8px_0px_0px_#0f172a]">
+                <div className="p-4 md:p-6 border-b-2 border-slate-900 flex flex-col md:flex-row md:items-center justify-between shrink-0 bg-slate-50 gap-3 md:gap-4">
+                  <h2 className="text-base sm:text-lg font-black text-slate-900 flex items-center gap-2 uppercase tracking-wider md:tracking-widest">
                     <ShoppingBag className="w-5 h-5" /> Database Penjualan
                   </h2>
-                  <div className="flex gap-2 border-2 border-slate-900 p-1 bg-white shadow-[2px_2px_0px_0px_#0f172a]">
+                  <div className="flex gap-2 border-2 border-slate-900 p-1 bg-white shadow-[2px_2px_0px_0px_#0f172a] w-full md:w-auto">
                     <button
+                      type="button"
                       onClick={() => setDatabaseSubTab("regular")}
-                      className={`px-4 py-2 font-black uppercase text-xs tracking-wider transition-colors ${databaseSubTab === "regular" ? "bg-slate-900 text-white animate-none" : "text-slate-600 hover:bg-slate-100"}`}
+                      className={`flex-1 md:flex-none min-h-[40px] px-3 sm:px-4 py-2 font-black uppercase text-[11px] sm:text-xs tracking-wider transition-colors cursor-pointer ${databaseSubTab === "regular" ? "bg-slate-900 text-white animate-none" : "text-slate-600 hover:bg-slate-100"}`}
                     >
                       Transaksi Regular
                     </button>
                     <button
+                      type="button"
                       onClick={() => setDatabaseSubTab("dropship")}
-                      className={`px-4 py-2 font-black uppercase text-xs tracking-wider transition-colors ${databaseSubTab === "dropship" ? "bg-slate-900 text-white animate-none" : "text-slate-600 hover:bg-slate-100"}`}
+                      className={`flex-1 md:flex-none min-h-[40px] px-3 sm:px-4 py-2 font-black uppercase text-[11px] sm:text-xs tracking-wider transition-colors cursor-pointer ${databaseSubTab === "dropship" ? "bg-slate-900 text-white animate-none" : "text-slate-600 hover:bg-slate-100"}`}
                     >
                       Transaksi Dropship (DS)
                     </button>
@@ -6795,9 +7612,9 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                                       <div className="text-[10px] font-black text-slate-400 uppercase tracking-widest leading-none mb-1">Subtotal</div>
                                       <div className="text-xs font-bold text-indigo-600">Rp {item.totalHarga.toLocaleString("id-ID")}</div>
                                       <div className="text-[9px] text-emerald-600 font-bold">Laba: Rp {item.laba.toLocaleString("id-ID")}</div>
-                                      <div className="flex items-center justify-end gap-1 mt-1.5">
-                                        <button onClick={(e) => { e.stopPropagation(); handleEditSale(item.originalSale); }} className="p-1 bg-white border border-slate-300 hover:border-slate-900 rounded transition-all" title="Edit Item"><Pencil className="w-3.5 h-3.5 text-slate-700" /></button>
-                                        <button onClick={(e) => { e.stopPropagation(); setSaleToDelete(item.originalSale); }} className="p-1 bg-rose-50 border border-rose-200 hover:border-rose-900 rounded transition-all" title="Hapus Item"><Trash2 className="w-3.5 h-3.5 text-rose-600" /></button>
+                                      <div className="flex items-center justify-end gap-2 mt-2">
+                                        <button type="button" onClick={(e) => { e.stopPropagation(); handleEditSale(item.originalSale); }} className="min-w-[40px] min-h-[40px] p-2 bg-white border border-slate-300 hover:border-slate-900 rounded transition-all flex items-center justify-center cursor-pointer" title="Edit Item" aria-label={`Edit ${item.namaBarang}`}><Pencil className="w-4 h-4 text-slate-700" /></button>
+                                        <button type="button" onClick={(e) => { e.stopPropagation(); setSaleToDelete(item.originalSale); }} className="min-w-[40px] min-h-[40px] p-2 bg-rose-50 border border-rose-200 hover:border-rose-900 rounded transition-all flex items-center justify-center cursor-pointer" title="Hapus Item" aria-label={`Hapus ${item.namaBarang}`}><Trash2 className="w-4 h-4 text-rose-600" /></button>
                                       </div>
                                    </div>
                                  </div>
@@ -6923,43 +7740,47 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                       </table>
                     </div>
 
-                    {/* Mobile View Dropship */}
-                    <div className="block xl:hidden p-4 space-y-4 bg-slate-50">
+                    {/* Mobile & Tablet Card View Dropship (1 col phone -> 2 col tablet/laptop) */}
+                    <div className="grid grid-cols-1 md:grid-cols-2 xl:hidden p-3 sm:p-4 gap-4 bg-slate-50">
                        {filteredSalesDS.length === 0 && (
-                         <div className="text-center p-12 bg-white border-2 border-slate-200 rounded-xl flex flex-col items-center justify-center gap-3">
+                         <div className="md:col-span-2 text-center p-12 bg-white border-2 border-slate-200 rounded-xl flex flex-col items-center justify-center gap-3">
                            <ShoppingBag className="w-8 h-8 text-slate-200" />
                            <p className="text-xs font-black text-slate-400 uppercase tracking-widest">DS Tidak Ditemukan</p>
                          </div>
                        )}
                        {virtualizedSalesDS.slice.map((s, idx) => (
-                         <div key={s.id || idx} className="bg-white border-2 border-slate-900 overflow-hidden shadow-[4px_4px_0px_0px_#0f172a] hover:translate-y-[-1px] transition-all">
-                            <div className="bg-slate-50 p-3 border-b-2 border-slate-900 flex justify-between items-center">
-                               <div className="flex flex-col">
-                                 <span className="text-[10px] font-black uppercase tracking-widest text-indigo-600">{s.tanggalOrder} • DS</span>
-                                 <span className="text-[9px] font-bold text-indigo-700 font-mono uppercase">Supplier: {s.kodeSupplier || "-"}</span>
+                         <div key={s.id || idx} className="bg-white border-2 border-slate-900 overflow-hidden shadow-[4px_4px_0px_0px_#0f172a] transition-all flex flex-col justify-between">
+                            <div className="bg-slate-50 p-3 border-b-2 border-slate-900 flex justify-between items-center gap-2">
+                               <div className="flex flex-col min-w-0">
+                                 <span className="text-[11px] font-black uppercase tracking-wider text-indigo-600">{s.tanggalOrder} • DS</span>
+                                 <span className="text-[10px] font-bold text-indigo-700 font-mono uppercase truncate">Supplier: {s.kodeSupplier || "-"}</span>
                                </div>
-                               <div className="flex items-center gap-1.5">
+                               <div className="flex items-center gap-2 shrink-0">
                                  <button
+                                   type="button"
                                    onClick={(e) => {
                                      e.stopPropagation();
                                      handleEditSaleDS(s);
                                    }}
-                                   className="p-1.5 bg-white border-2 border-slate-900 shadow-[2px_2px_0px_0px_#000] active:shadow-none hover:bg-slate-100 transition-all flex items-center justify-center"
+                                   className="min-w-[40px] min-h-[40px] p-2 bg-white border-2 border-slate-900 shadow-[2px_2px_0px_0px_#000] active:shadow-none hover:bg-slate-100 transition-all flex items-center justify-center cursor-pointer"
                                    title="Edit Transaksi DS"
+                                   aria-label="Edit Transaksi DS"
                                  >
-                                   <Pencil className="w-3.5 h-3.5 text-slate-800" />
+                                   <Pencil className="w-4 h-4 text-slate-800" />
                                  </button>
                                  <button
+                                   type="button"
                                    onClick={(e) => {
                                      e.stopPropagation();
                                      prepareExportTextForDS(s);
                                    }}
-                                   className="p-1.5 bg-indigo-50 border-2 border-slate-900 shadow-[2px_2px_0px_0px_#000] active:shadow-none hover:bg-indigo-100 transition-all flex items-center justify-center"
+                                   className="min-w-[40px] min-h-[40px] p-2 bg-indigo-50 border-2 border-slate-900 shadow-[2px_2px_0px_0px_#000] active:shadow-none hover:bg-indigo-100 transition-all flex items-center justify-center cursor-pointer"
                                    title="Export / Salin Format Order Dropship Ini"
+                                   aria-label="Salin Format Order DS"
                                  >
-                                   <Copy className="w-3.5 h-3.5 text-indigo-600" />
+                                   <Copy className="w-4 h-4 text-indigo-600" />
                                  </button>
-                                 <button onClick={() => setSaleDSToDelete(s)} className="p-1.5 bg-rose-50 border-2 border-slate-900 shadow-[2px_2px_0px_0px_#000] active:shadow-none hover:bg-rose-100 transition-all flex items-center justify-center" title="Hapus Transaksi DS"><Trash2 className="w-3.5 h-3.5 text-rose-600" /></button>
+                                 <button type="button" onClick={() => setSaleDSToDelete(s)} className="min-w-[40px] min-h-[40px] p-2 bg-rose-50 border-2 border-slate-900 shadow-[2px_2px_0px_0px_#000] active:shadow-none hover:bg-rose-100 transition-all flex items-center justify-center cursor-pointer" title="Hapus Transaksi DS" aria-label="Hapus Transaksi DS"><Trash2 className="w-4 h-4 text-rose-600" /></button>
                                </div>
                             </div>
                             <div className="p-4 space-y-4">
@@ -7068,22 +7889,24 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
 
           {/* Database Barang Masuk TAB */}
           {activeTab === "barang_masuk" && (
-            <section className="col-span-12 flex flex-col min-h-[500px] min-w-0">
-              <div className="bg-white border-2 border-slate-900 flex flex-col flex-1 overflow-hidden shadow-[8px_8px_0px_0px_#0f172a]">
-                <div className="p-6 border-b-2 border-slate-900 flex flex-col md:flex-row md:items-center justify-between shrink-0 bg-slate-50 gap-4">
-                  <h2 className="text-lg font-black text-slate-900 flex items-center gap-2 uppercase tracking-widest">
+            <section className="md:col-span-12 flex flex-col min-h-[500px] min-w-0">
+              <div className="bg-white border-2 border-slate-900 flex flex-col flex-1 overflow-hidden shadow-[4px_4px_0px_0px_#0f172a] md:shadow-[8px_8px_0px_0px_#0f172a]">
+                <div className="p-4 md:p-6 border-b-2 border-slate-900 flex flex-col md:flex-row md:items-center justify-between shrink-0 bg-slate-50 gap-3 md:gap-4">
+                  <h2 className="text-base sm:text-lg font-black text-slate-900 flex items-center gap-2 uppercase tracking-wider md:tracking-widest">
                     <ArrowDown className="w-5 h-5" /> Database Barang Masuk
                   </h2>
-                  <div className="flex flex-wrap gap-4">
+                  <div className="flex flex-col sm:flex-row flex-wrap gap-2.5 md:gap-4 w-full md:w-auto">
                     <button
+                      type="button"
                       onClick={() => setIsIncomingTextModalOpen(true)}
-                      className="px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-black uppercase tracking-widest text-xs border-2 border-slate-900 shadow-[4px_4px_0px_0px_#0f172a] hover:translate-y-[2px] hover:translate-x-[2px] hover:shadow-[2px_2px_0px_0px_#0f172a] active:translate-y-[4px] active:translate-x-[4px] active:shadow-none transition-all flex items-center gap-2"
+                      className="min-h-[44px] w-full sm:w-auto px-4 md:px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-black uppercase tracking-wider text-xs border-2 border-slate-900 shadow-[3px_3px_0px_0px_#0f172a] md:shadow-[4px_4px_0px_0px_#0f172a] active:translate-y-[2px] active:shadow-none transition-all flex items-center justify-center gap-2 cursor-pointer"
                     >
                       <Plus className="w-4 h-4" /> TAMBAH VIA TEKS
                     </button>
                     <button
+                      type="button"
                       onClick={() => setIsIncomingModalOpen(true)}
-                      className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-black uppercase tracking-widest text-xs border-2 border-slate-900 shadow-[4px_4px_0px_0px_#0f172a] hover:translate-y-[2px] hover:translate-x-[2px] hover:shadow-[2px_2px_0px_0px_#0f172a] active:translate-y-[4px] active:translate-x-[4px] active:shadow-none transition-all flex items-center gap-2"
+                      className="min-h-[44px] w-full sm:w-auto px-4 md:px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-black uppercase tracking-wider text-xs border-2 border-slate-900 shadow-[3px_3px_0px_0px_#0f172a] md:shadow-[4px_4px_0px_0px_#0f172a] active:translate-y-[2px] active:shadow-none transition-all flex items-center justify-center gap-2 cursor-pointer"
                     >
                       <Plus className="w-4 h-4" /> TAMBAH DATA MASUK
                     </button>
@@ -7143,7 +7966,8 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                   className="flex-1 overflow-x-auto overflow-y-auto min-w-0 max-h-[600px] relative scrollbar-thin"
                   onScroll={handleIncomingScroll}
                 >
-                  <table className="w-full text-left whitespace-nowrap min-w-[1000px] border-collapse table-auto">
+                  {/* Desktop Table View */}
+                  <table className="hidden md:table w-full text-left whitespace-nowrap min-w-[1000px] border-collapse table-auto">
                     <thead className="bg-slate-900 text-white sticky top-0 z-10 text-[10px] uppercase tracking-widest font-black">
                       <tr>
                         <th className="px-6 py-4 border-r border-slate-700">
@@ -7247,6 +8071,67 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                       )}
                     </tbody>
                   </table>
+
+                  {/* Mobile Card View (Barang Masuk) */}
+                  <div className="block md:hidden p-3 space-y-3 bg-slate-50">
+                    {filteredIncomingGoods.length === 0 ? (
+                      <div className="p-10 text-center bg-white border-2 border-slate-200 rounded-lg text-xs font-bold text-slate-500">
+                        {incomingGoods.length === 0
+                          ? "Belum ada data barang masuk."
+                          : "Tidak ada data barang masuk yang cocok dengan pencarian."}
+                      </div>
+                    ) : (
+                      virtualizedIncomingGoods.slice.map((g, idx) => (
+                        <div key={g.id || idx} className="bg-white border-2 border-slate-900 shadow-[3px_3px_0px_0px_#0f172a] overflow-hidden">
+                          <div className="px-3 py-2 bg-slate-50 border-b-2 border-slate-900 flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-bold text-slate-600 font-mono">
+                              {g.tanggal
+                                ? new Date(
+                                    g.tanggal.seconds ? g.tanggal.seconds * 1000 : g.tanggal,
+                                  ).toLocaleDateString("id-ID", {
+                                    day: "2-digit",
+                                    month: "2-digit",
+                                    year: "numeric",
+                                    hour: "2-digit",
+                                    minute: "2-digit",
+                                  })
+                                : "-"}
+                            </span>
+                            <span className="px-2 py-0.5 bg-indigo-100 border border-slate-900 text-indigo-900 font-black font-mono text-xs">
+                              +{g.qty} Qty
+                            </span>
+                          </div>
+                          <div className="p-3 flex items-center justify-between gap-3">
+                            <div className="min-w-0 space-y-1">
+                              <h3 className="text-xs font-black text-slate-900 leading-snug">{g.namaBarang}</h3>
+                              <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono text-slate-600">
+                                <span className="bg-slate-100 px-1.5 py-0.5 border border-slate-300 font-bold">{g.kodeBarang}</span>
+                                <span>Supplier: <strong className="text-slate-800">{g.supplier || "-"}</strong></span>
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => handleEditIncomingClick(g)}
+                                aria-label={`Edit barang masuk ${g.namaBarang}`}
+                                className="min-w-[40px] min-h-[40px] p-2 bg-white border-2 border-slate-900 text-slate-800 hover:bg-indigo-50 flex items-center justify-center cursor-pointer"
+                              >
+                                <Pencil className="w-4 h-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setIncomingToDelete(g)}
+                                aria-label={`Hapus barang masuk ${g.namaBarang}`}
+                                className="min-w-[40px] min-h-[40px] p-2 bg-rose-50 border-2 border-slate-900 text-rose-700 hover:bg-rose-100 flex items-center justify-center cursor-pointer"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
                 </div>
 
                 {/* Pagination Footer */}
@@ -7297,35 +8182,35 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
 
           {/* Iklan (Advertisement Expenditures) TAB */}
           {activeTab === "iklan" && (
-            <section className="col-span-12 flex flex-col min-h-[500px]">
-              <div className="bg-white border-4 border-slate-900 flex flex-col flex-1 overflow-hidden shadow-[12px_12px_0px_0px_#0f172a]">
+            <section className="md:col-span-12 flex flex-col min-h-[500px] min-w-0">
+              <div className="bg-white border-2 md:border-4 border-slate-900 flex flex-col flex-1 overflow-hidden shadow-[4px_4px_0px_0px_#0f172a] md:shadow-[12px_12px_0px_0px_#0f172a]">
                 
                 {/* Section Header */}
-                <div className="p-6 border-b-4 border-slate-900 bg-slate-50 flex flex-col lg:flex-row lg:items-center justify-between shrink-0 gap-4">
+                <div className="p-4 md:p-6 border-b-2 md:border-b-4 border-slate-900 bg-slate-50 flex flex-col lg:flex-row lg:items-center justify-between shrink-0 gap-3 md:gap-4">
                   <div>
-                    <h2 className="text-2xl font-black text-slate-900 flex items-center gap-2 uppercase tracking-widest leading-none font-sans">
-                      <Megaphone className="w-8 h-8 border-2 border-slate-900 bg-white p-1 shadow-[2px_2px_0px_0px_#0f172a]" />
+                    <h2 className="text-lg sm:text-xl md:text-2xl font-black text-slate-900 flex items-center gap-2 uppercase tracking-wider md:tracking-widest leading-tight font-sans">
+                      <Megaphone className="w-7 h-7 md:w-8 md:h-8 border-2 border-slate-900 bg-white p-1 shadow-[2px_2px_0px_0px_#0f172a] shrink-0" />
                       Database Pengeluaran Iklan
                     </h2>
-                    <p className="text-xs font-black uppercase text-slate-500 tracking-wider mt-1.5 leading-relaxed">
-                      MENAMPILKAN SEMUA DATA PENGELUARAN IKLAN YANG TELAH TERSIMPAN DALAM DATABASE.
+                    <p className="text-[11px] md:text-xs font-bold uppercase text-slate-500 tracking-wide mt-1 leading-relaxed">
+                      Menampilkan semua data pengeluaran iklan yang tersimpan di database.
                     </p>
                   </div>
-                  <div className="flex flex-col sm:flex-row gap-3">
-                    <div className="relative group">
-                      <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400 group-focus-within:text-slate-900 transition-colors" />
+                  <div className="flex flex-col sm:flex-row sm:flex-wrap gap-2.5 md:gap-3 w-full lg:w-auto">
+                    <div className="relative group w-full sm:w-64">
+                      <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400 group-focus-within:text-slate-900 transition-colors" />
                       <input
                         type="text"
                         placeholder="Cari Tanggal / No Pesanan..."
                         value={searchIklanQuery}
                         onChange={(e) => setSearchIklanQuery(e.target.value)}
-                        className="pl-11 pr-4 py-3 bg-white border-2 border-slate-900 font-bold text-xs uppercase tracking-widest shadow-[4px_4px_0px_0px_#0f172a] focus:outline-none focus:translate-x-[1px] focus:translate-y-[1px] focus:shadow-[2px_2px_0px_0px_#0f172a] transition-all w-full sm:w-64"
+                        className="pl-10 pr-4 py-2.5 min-h-[44px] bg-white border-2 border-slate-900 font-bold text-xs uppercase tracking-wider shadow-[2px_2px_0px_0px_#0f172a] md:shadow-[4px_4px_0px_0px_#0f172a] focus:outline-none transition-all w-full"
                       />
                     </div>
                     <button
                       type="button"
                       onClick={() => setFilterDuplicateIklanOnly((prev) => !prev)}
-                      className={`px-4 py-3 border-2 border-slate-900 font-black uppercase tracking-wider text-xs shadow-[4px_4px_0px_0px_#0f172a] hover:translate-x-[1px] hover:translate-y-[1px] hover:shadow-[2px_2px_0px_0px_#0f172a] active:translate-x-[2px] active:translate-y-[2px] active:shadow-none transition-all flex items-center justify-center gap-2 ${
+                      className={`min-h-[44px] px-4 py-2.5 border-2 border-slate-900 font-black uppercase tracking-wider text-xs shadow-[2px_2px_0px_0px_#0f172a] md:shadow-[4px_4px_0px_0px_#0f172a] active:translate-y-[2px] active:shadow-none transition-all flex items-center justify-center gap-2 cursor-pointer ${
                         filterDuplicateIklanOnly
                           ? "bg-amber-400 text-slate-950 ring-2 ring-amber-500"
                           : duplicateIklanMap.size > 0
@@ -7342,8 +8227,9 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                       </span>
                     </button>
                     <button
+                      type="button"
                       onClick={() => handleOpenIklanModal()}
-                      className="px-6 py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-black uppercase tracking-widest text-xs border-2 border-slate-900 shadow-[4px_4px_0px_0px_#0f172a] hover:translate-x-[2px] hover:translate-y-[2px] hover:shadow-[2px_2px_0px_0px_#0f172a] active:translate-x-[4px] active:translate-y-[4px] active:shadow-none transition-all flex items-center justify-center gap-2"
+                      className="min-h-[44px] px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-black uppercase tracking-wider text-xs border-2 border-slate-900 shadow-[2px_2px_0px_0px_#0f172a] md:shadow-[4px_4px_0px_0px_#0f172a] active:translate-y-[2px] active:shadow-none transition-all flex items-center justify-center gap-2 cursor-pointer"
                     >
                       <Plus className="w-4 h-4" /> TAMBAH IKLAN
                     </button>
@@ -7401,43 +8287,44 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                   </div>
                 )}
 
-                {/* Table View */}
+                {/* List / Table View */}
                 <div className="flex-1 overflow-auto min-h-[400px]">
-                  <table className="w-full text-left whitespace-nowrap min-w-[800px] border-collapse table-auto text-xs">
-                    <thead className="bg-slate-900 text-white sticky top-0 z-10 font-black uppercase text-[10px] tracking-widest border-b-2 border-slate-950">
-                      <tr>
-                        <th className="px-6 py-4 border-r border-slate-700 text-center w-16">#</th>
-                        <th className="px-6 py-4 border-r border-slate-700">Tanggal</th>
-                        <th className="px-6 py-4 border-r border-slate-700 text-right">Total Pembayaran</th>
-                        <th className="px-6 py-4 border-r border-slate-700">No. Pesanan</th>
-                        <th className="px-6 py-4 text-center w-24">Aksi</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y-2 divide-slate-100 bg-white">
-                      {(() => {
-                        const sortedFiltered = iklanList
-                          .slice()
-                          .sort((a, b) => {
-                            const da = parseToDate(a.tanggal) || new Date(0);
-                            const db = parseToDate(b.tanggal) || new Date(0);
-                            return db.getTime() - da.getTime();
-                          })
-                          .filter(iklan => {
-                            if (filterDuplicateIklanOnly) {
-                              const np = (iklan.noPesanan || "").trim().toLowerCase();
-                              if (!np || !duplicateIklanMap.has(np)) return false;
-                            }
-                            const q = searchIklanQuery.toLowerCase();
-                            return (
-                              iklan.tanggal.toLowerCase().includes(q) ||
-                              (iklan.noPesanan && iklan.noPesanan.toLowerCase().includes(q))
-                            );
-                          });
-                        
-                        const displayList = (showFullIklan || filterDuplicateIklanOnly) ? sortedFiltered : sortedFiltered.slice(0, 5);
-                        
+                  {(() => {
+                    const sortedFiltered = iklanList
+                      .slice()
+                      .sort((a, b) => {
+                        const da = parseToDate(a.tanggal) || new Date(0);
+                        const db = parseToDate(b.tanggal) || new Date(0);
+                        return db.getTime() - da.getTime();
+                      })
+                      .filter(iklan => {
+                        if (filterDuplicateIklanOnly) {
+                          const np = (iklan.noPesanan || "").trim().toLowerCase();
+                          if (!np || !duplicateIklanMap.has(np)) return false;
+                        }
+                        const q = searchIklanQuery.toLowerCase();
                         return (
-                          <>
+                          iklan.tanggal.toLowerCase().includes(q) ||
+                          (iklan.noPesanan && iklan.noPesanan.toLowerCase().includes(q))
+                        );
+                      });
+                    
+                    const displayList = (showFullIklan || filterDuplicateIklanOnly) ? sortedFiltered : sortedFiltered.slice(0, 5);
+
+                    return (
+                      <>
+                        {/* Desktop Table */}
+                        <table className="hidden md:table w-full text-left whitespace-nowrap min-w-[800px] border-collapse table-auto text-xs">
+                          <thead className="bg-slate-900 text-white sticky top-0 z-10 font-black uppercase text-[10px] tracking-widest border-b-2 border-slate-950">
+                            <tr>
+                              <th className="px-6 py-4 border-r border-slate-700 text-center w-16">#</th>
+                              <th className="px-6 py-4 border-r border-slate-700">Tanggal</th>
+                              <th className="px-6 py-4 border-r border-slate-700 text-right">Total Pembayaran</th>
+                              <th className="px-6 py-4 border-r border-slate-700">No. Pesanan</th>
+                              <th className="px-6 py-4 text-center w-24">Aksi</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y-2 divide-slate-100 bg-white">
                             {displayList.map((iklan, index) => {
                               const normNoPesanan = (iklan.noPesanan || "").trim().toLowerCase();
                               const duplicateItems = normNoPesanan && normNoPesanan !== "-" ? duplicateIklanMap.get(normNoPesanan) : undefined;
@@ -7476,7 +8363,7 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                                           <button
                                             type="button"
                                             onClick={() => setSearchIklanQuery(iklan.noPesanan)}
-                                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-black bg-amber-200 hover:bg-amber-300 text-amber-950 border border-amber-400 transition-colors"
+                                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-black bg-amber-200 hover:bg-amber-300 text-amber-950 border border-amber-400 transition-colors cursor-pointer"
                                             title={`No. Pesanan ini muncul ${duplicateItems.length} kali di database. Klik untuk memfilter No. Pesanan ini.`}
                                           >
                                             <AlertTriangle className="w-3 h-3 text-amber-700" />
@@ -7489,18 +8376,22 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                                     )}
                                   </td>
                                   <td className="px-6 py-4 text-center">
-                                    <div className="flex items-center justify-center gap-2 opacity-0 group-hover:opacity-100 transition-opacity">
+                                    <div className="flex items-center justify-center gap-2 opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-opacity">
                                       <button
+                                        type="button"
                                         onClick={() => handleOpenIklanModal(iklan)}
-                                        className="p-2 bg-indigo-50 text-indigo-600 border-2 border-indigo-200 rounded hover:bg-indigo-600 hover:text-white hover:border-indigo-600 transition-all"
+                                        className="p-2 bg-indigo-50 text-indigo-600 border-2 border-indigo-200 rounded hover:bg-indigo-600 hover:text-white hover:border-indigo-600 transition-all cursor-pointer"
                                         title="Edit"
+                                        aria-label="Edit pengeluaran iklan"
                                       >
                                         <Pencil className="w-3.5 h-3.5" />
                                       </button>
                                       <button
+                                        type="button"
                                         onClick={() => setIklanToDelete(iklan)}
-                                        className="p-2 bg-rose-50 text-rose-600 border-2 border-rose-200 rounded hover:bg-rose-600 hover:text-white hover:border-rose-600 transition-all"
+                                        className="p-2 bg-rose-50 text-rose-600 border-2 border-rose-200 rounded hover:bg-rose-600 hover:text-white hover:border-rose-600 transition-all cursor-pointer"
                                         title="Hapus"
+                                        aria-label="Hapus pengeluaran iklan"
                                       >
                                         <Trash2 className="w-3.5 h-3.5" />
                                       </button>
@@ -7513,8 +8404,9 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                               <tr>
                                 <td colSpan={5} className="p-0">
                                   <button
+                                    type="button"
                                     onClick={() => setShowFullIklan(!showFullIklan)}
-                                    className="w-full py-4 bg-slate-50 hover:bg-slate-100 text-slate-600 font-black uppercase text-[10px] tracking-[0.2em] flex items-center justify-center gap-3 transition-colors border-t border-slate-200"
+                                    className="w-full py-4 bg-slate-50 hover:bg-slate-100 text-slate-600 font-black uppercase text-[10px] tracking-[0.2em] flex items-center justify-center gap-3 transition-colors border-t border-slate-200 cursor-pointer"
                                   >
                                     {showFullIklan ? (
                                       <>
@@ -7543,7 +8435,7 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                                     <button
                                       type="button"
                                       onClick={() => setFilterDuplicateIklanOnly(false)}
-                                      className="mt-2 px-4 py-2 bg-slate-900 text-white font-black uppercase text-[10px] tracking-widest border border-slate-900"
+                                      className="mt-2 px-4 py-2 bg-slate-900 text-white font-black uppercase text-[10px] tracking-widest border border-slate-900 cursor-pointer"
                                     >
                                       Tampilkan Semua Data
                                     </button>
@@ -7551,27 +8443,134 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                                 </td>
                               </tr>
                             )}
-                          </>
-                        );
-                      })()}
-                      {iklanList.length === 0 && (
-                        <tr>
-                          <td colSpan={5} className="px-6 py-20 text-center">
-                            <div className="flex flex-col items-center gap-3">
-                              <Megaphone className="w-12 h-12 text-slate-200" />
-                              <p className="font-black text-slate-400 uppercase tracking-widest text-sm">Belum Ada Data Pengeluaran Iklan</p>
-                              <button 
+                            {iklanList.length === 0 && (
+                              <tr>
+                                <td colSpan={5} className="px-6 py-20 text-center">
+                                  <div className="flex flex-col items-center gap-3">
+                                    <Megaphone className="w-12 h-12 text-slate-200" />
+                                    <p className="font-black text-slate-400 uppercase tracking-widest text-sm">Belum Ada Data Pengeluaran Iklan</p>
+                                    <button 
+                                      type="button"
+                                      onClick={() => handleOpenIklanModal()}
+                                      className="mt-2 px-4 py-2 bg-emerald-50 text-emerald-700 border-2 border-emerald-200 font-bold uppercase text-[10px] tracking-widest hover:bg-emerald-600 hover:text-white hover:border-emerald-600 transition-all cursor-pointer"
+                                    >
+                                      Mulai Tambah Data
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            )}
+                          </tbody>
+                        </table>
+
+                        {/* Mobile Card View (Iklan) */}
+                        <div className="block md:hidden p-3 space-y-3 bg-slate-50">
+                          {displayList.map((iklan, index) => {
+                            const normNoPesanan = (iklan.noPesanan || "").trim().toLowerCase();
+                            const duplicateItems = normNoPesanan && normNoPesanan !== "-" ? duplicateIklanMap.get(normNoPesanan) : undefined;
+                            const isDuplicate = !!duplicateItems && duplicateItems.length > 1;
+                            return (
+                              <div
+                                key={iklan.id}
+                                className={`border-2 border-slate-900 shadow-[3px_3px_0px_0px_#0f172a] overflow-hidden ${
+                                  isDuplicate ? "bg-amber-50" : "bg-white"
+                                }`}
+                              >
+                                <div className="px-3 py-2 bg-slate-50 border-b-2 border-slate-900 flex items-center justify-between gap-2">
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <span className="px-1.5 py-0.5 bg-slate-900 text-white text-[10px] font-black font-mono shrink-0">
+                                      #{index + 1}
+                                    </span>
+                                    <span className="text-xs font-black text-slate-900 truncate">{iklan.tanggal}</span>
+                                  </div>
+                                  {isDuplicate && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setSearchIklanQuery(iklan.noPesanan)}
+                                      className="px-2 py-0.5 bg-amber-300 border border-amber-700 text-amber-950 text-[10px] font-black rounded shrink-0 cursor-pointer"
+                                    >
+                                      GANDA ({duplicateItems.length}x)
+                                    </button>
+                                  )}
+                                </div>
+                                <div className="p-3 flex items-center justify-between gap-3">
+                                  <div className="min-w-0 space-y-1">
+                                    <div className="text-base font-black font-mono text-emerald-700">
+                                      Rp {iklan.totalPembayaran.toLocaleString("id-ID")}
+                                    </div>
+                                    <div className="text-[11px] font-mono text-slate-600 truncate">
+                                      No. Pesanan: <strong className="text-slate-900">{iklan.noPesanan || "-"}</strong>
+                                    </div>
+                                  </div>
+                                  <div className="flex items-center gap-2 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleOpenIklanModal(iklan)}
+                                      aria-label="Edit pengeluaran iklan"
+                                      className="min-w-[40px] min-h-[40px] p-2 bg-indigo-50 text-indigo-700 border-2 border-slate-900 flex items-center justify-center cursor-pointer"
+                                    >
+                                      <Pencil className="w-4 h-4" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setIklanToDelete(iklan)}
+                                      aria-label="Hapus pengeluaran iklan"
+                                      className="min-w-[40px] min-h-[40px] p-2 bg-rose-50 text-rose-700 border-2 border-slate-900 flex items-center justify-center cursor-pointer"
+                                    >
+                                      <Trash2 className="w-4 h-4" />
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+                            );
+                          })}
+                          {sortedFiltered.length > 5 && !filterDuplicateIklanOnly && (
+                            <button
+                              type="button"
+                              onClick={() => setShowFullIklan(!showFullIklan)}
+                              className="w-full min-h-[44px] py-3 bg-white border-2 border-slate-900 text-slate-800 font-black uppercase text-xs tracking-wider flex items-center justify-center gap-2 cursor-pointer"
+                            >
+                              {showFullIklan ? (
+                                <>
+                                  <ChevronUp className="w-4 h-4" /> Sembunyikan Data Lama
+                                </>
+                              ) : (
+                                <>
+                                  <ChevronDown className="w-4 h-4" /> Tampilkan Semua ({sortedFiltered.length})
+                                </>
+                              )}
+                            </button>
+                          )}
+                          {iklanList.length > 0 && sortedFiltered.length === 0 && filterDuplicateIklanOnly && (
+                            <div className="p-8 bg-white border-2 border-slate-900 text-center space-y-2">
+                              <CheckCircle2 className="w-8 h-8 text-emerald-500 mx-auto" />
+                              <p className="font-black text-slate-800 text-xs uppercase">Tidak Ada Data Duplikat</p>
+                              <button
+                                type="button"
+                                onClick={() => setFilterDuplicateIklanOnly(false)}
+                                className="min-h-[40px] px-4 py-2 bg-slate-900 text-white font-black uppercase text-xs cursor-pointer"
+                              >
+                                Tampilkan Semua
+                              </button>
+                            </div>
+                          )}
+                          {iklanList.length === 0 && (
+                            <div className="p-8 bg-white border-2 border-slate-900 text-center space-y-3">
+                              <Megaphone className="w-10 h-10 text-slate-300 mx-auto" />
+                              <p className="font-black text-slate-500 uppercase text-xs">Belum Ada Data Pengeluaran Iklan</p>
+                              <button
+                                type="button"
                                 onClick={() => handleOpenIklanModal()}
-                                className="mt-2 px-4 py-2 bg-emerald-50 text-emerald-700 border-2 border-emerald-200 font-bold uppercase text-[10px] tracking-widest hover:bg-emerald-600 hover:text-white hover:border-emerald-600 transition-all"
+                                className="min-h-[44px] px-4 py-2 bg-emerald-600 text-white font-bold uppercase text-xs border-2 border-slate-900 cursor-pointer"
                               >
                                 Mulai Tambah Data
                               </button>
                             </div>
-                          </td>
-                        </tr>
-                      )}
-                    </tbody>
-                  </table>
+                          )}
+                        </div>
+                      </>
+                    );
+                  })()}
                 </div>
               </div>
             </section>
@@ -7579,29 +8578,30 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
 
           {/* REVIEWS TAB */}
           {activeTab === "reviews" && (
-            <section className="col-span-12 flex flex-col pt-8">
+            <section className="md:col-span-12 flex flex-col pt-1 md:pt-8 min-w-0">
               <AdminReviews />
             </section>
           )}
 
           {/* Penjualan Mingguan TAB */}
           {activeTab === "penjualan_mingguan" && (
-            <section className="col-span-12 flex flex-col min-h-[500px]">
-              <div className="bg-white border-4 border-slate-900 flex flex-col flex-1 overflow-hidden shadow-[12px_12px_0px_0px_#0f172a]">
+            <section className="md:col-span-12 flex flex-col min-h-[500px] min-w-0">
+              <div className="bg-white border-2 md:border-4 border-slate-900 flex flex-col flex-1 overflow-hidden shadow-[4px_4px_0px_0px_#0f172a] md:shadow-[12px_12px_0px_0px_#0f172a]">
                 
                 {/* Section Header */}
-                <div className="p-6 border-b-4 border-slate-900 bg-slate-50 flex flex-col lg:flex-row lg:items-center justify-between shrink-0 gap-4">
+                <div className="p-4 md:p-6 border-b-2 md:border-b-4 border-slate-900 bg-slate-50 flex flex-col lg:flex-row lg:items-center justify-between shrink-0 gap-3 md:gap-4">
                   <div>
-                    <h2 className="text-2xl font-black text-slate-900 flex items-center gap-2 uppercase tracking-widest leading-none font-sans">
-                      <Calendar className="w-8 h-8 border-2 border-slate-900 bg-white p-1 shadow-[2px_2px_0px_0px_#0f172a]" />
-                      LAPORAN PENJUALAN MINGGUAN {selectedReportYear}
+                    <h2 className="text-lg sm:text-xl md:text-2xl font-black text-slate-900 flex items-center gap-2 uppercase tracking-wider md:tracking-widest leading-tight font-sans">
+                      <Calendar className="w-7 h-7 md:w-8 md:h-8 border-2 border-slate-900 bg-white p-1 shadow-[2px_2px_0px_0px_#0f172a] shrink-0" />
+                      LAPORAN MINGGUAN {selectedReportYear}
                     </h2>
-                    <p className="text-xs font-black uppercase text-slate-500 tracking-wider mt-1.5 leading-relaxed">
-                      EVALUASI MINGGUAN: HARGA POKOK PRODUKSI, LABA KOTOR, BIAYA IKLAN, ROI & NET PROFITS
+                    <p className="text-[11px] md:text-xs font-bold uppercase text-slate-500 tracking-wide mt-1 leading-relaxed">
+                      Evaluasi Mingguan: HPP, Laba Kotor, Biaya Iklan, ROI &amp; Net Profit
                     </p>
                   </div>
-                  <div className="flex flex-wrap items-center gap-3">
+                  <div className="flex flex-wrap items-center gap-2.5 md:gap-3">
                     <button
+                      type="button"
                       onClick={() => {
                         const allExpanded: Record<number, boolean> = {};
                         for (let i = 1; i <= 12; i++) {
@@ -7609,11 +8609,12 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                         }
                         setExpandedMonths(allExpanded);
                       }}
-                      className="px-3 py-2.5 bg-indigo-50 border-2 border-slate-900 font-black text-[11px] uppercase tracking-wider text-indigo-900 shadow-[4px_4px_0px_0px_#0f172a] hover:translate-x-[1px] hover:translate-y-[1px] hover:shadow-[2px_2px_0px_0px_#0f172a] active:translate-x-[2px] active:translate-y-[2px] active:shadow-none transition-all cursor-pointer"
+                      className="min-h-[44px] md:min-h-0 px-3 py-2.5 bg-indigo-50 border-2 border-slate-900 font-black text-[11px] uppercase tracking-wider text-indigo-900 shadow-[2px_2px_0px_0px_#0f172a] md:shadow-[4px_4px_0px_0px_#0f172a] active:translate-y-[1px] active:shadow-none transition-all cursor-pointer"
                     >
                       👁️ Buka Semua
                     </button>
                     <button
+                      type="button"
                       onClick={() => {
                         const allCollapsed: Record<number, boolean> = {};
                         for (let i = 1; i <= 12; i++) {
@@ -7621,16 +8622,16 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                         }
                         setExpandedMonths(allCollapsed);
                       }}
-                      className="px-3 py-2.5 bg-slate-100 border-2 border-slate-900 font-black text-[11px] uppercase tracking-wider text-slate-700 shadow-[4px_4px_0px_0px_#0f172a] hover:translate-x-[1px] hover:translate-y-[1px] hover:shadow-[2px_2px_0px_0px_#0f172a] active:translate-x-[2px] active:translate-y-[2px] active:shadow-none transition-all cursor-pointer"
+                      className="min-h-[44px] md:min-h-0 px-3 py-2.5 bg-slate-100 border-2 border-slate-900 font-black text-[11px] uppercase tracking-wider text-slate-700 shadow-[2px_2px_0px_0px_#0f172a] md:shadow-[4px_4px_0px_0px_#0f172a] active:translate-y-[1px] active:shadow-none transition-all cursor-pointer"
                     >
                       📁 Tutup Semua
                     </button>
                     <div className="h-6 w-[2px] bg-slate-300 hidden sm:block mx-1"></div>
-                    <span className="text-xs font-black uppercase text-slate-500 tracking-widest whitespace-nowrap">PILIH TAHUN:</span>
+                    <span className="text-xs font-black uppercase text-slate-500 tracking-wider whitespace-nowrap hidden sm:inline">PILIH TAHUN:</span>
                     <select
                       value={selectedReportYear}
                       onChange={(e) => setSelectedReportYear(Number(e.target.value))}
-                      className="px-4 py-2.5 bg-white border-2 border-slate-900 font-black text-xs uppercase tracking-widest shadow-[4px_4px_0px_0px_#0f172a] focus:outline-none focus:translate-x-[1px] focus:translate-y-[1px] focus:shadow-[2px_2px_0px_0px_#0f172a] transition-all cursor-pointer"
+                      className="min-h-[44px] md:min-h-0 px-4 py-2.5 bg-white border-2 border-slate-900 font-black text-xs uppercase tracking-wider shadow-[2px_2px_0px_0px_#0f172a] md:shadow-[4px_4px_0px_0px_#0f172a] focus:outline-none transition-all cursor-pointer"
                     >
                       {Array.from({ length: 9 }, (_, i) => 2026 + i).map((y) => (
                         <option key={y} value={y}>
@@ -7643,7 +8644,7 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
 
 
                 {/* 12 Months Weekly Tables */}
-                <div className="flex-1 overflow-y-auto p-6 md:p-8 space-y-12">
+                <div className="flex-1 overflow-y-auto p-3 sm:p-5 md:p-8 space-y-5 md:space-y-12">
                   {(() => {
                     const { parsedSales, parsedSalesDS, parsedIklanList } = getWeeklyCalculations();
 
@@ -7678,7 +8679,7 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                         );
 
                         const regularHpp = wkSales.reduce((sum, curr) => sum + (curr.totalHpp || 0), 0);
-                        const dropshipHpp = wkSalesDS.reduce((sum, curr) => sum + ((curr.hpp || 0) * (curr.qty || 1)), 0);
+                        const dropshipHpp = wkSalesDS.reduce((sum, curr) => sum + Math.round((curr.hpp || 0) * (curr.qty || 1)), 0);
 
                         const profitVal = manualEntry ? manualEntry.profit : wkSales.reduce((sum, curr) => sum + (curr.laba || 0), 0);
                         const profitDSVal = manualEntry ? manualEntry.profitDS : wkSalesDS.reduce((sum, curr) => sum + (curr.laba || 0), 0);
@@ -7719,17 +8720,18 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                       const monthRoi = sumIklan > 0 ? (monthNett / sumIklan) * 100 : 0;
 
                       return (
-                        <div key={mIdx} className="bg-white border-4 border-slate-900 shadow-[8px_8px_0px_0px_#0f172a] overflow-hidden">
+                        <div key={mIdx} className="bg-white border-2 md:border-4 border-slate-900 shadow-[4px_4px_0px_0px_#0f172a] md:shadow-[8px_8px_0px_0px_#0f172a] overflow-hidden">
                           {/* Month Title Header */}
-                          <div className={`px-6 py-4 bg-slate-900 text-white flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 ${isExpanded ? "border-b-2 border-slate-950" : ""}`}>
-                            <div className="flex items-center gap-3 flex-wrap">
+                          <div className={`px-4 py-3 md:px-6 md:py-4 bg-slate-900 text-white flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 ${isExpanded ? "border-b-2 border-slate-950" : ""}`}>
+                            <div className="flex items-center gap-2.5 sm:gap-3 flex-wrap">
                               <span className="text-lg leading-none">{isExpanded ? "📊" : "📁"}</span>
-                              <h3 className="text-sm font-black tracking-widest uppercase font-sans">
+                              <h3 className="text-xs sm:text-sm font-black tracking-wider uppercase font-sans">
                                 BULAN {mName} {selectedReportYear}
                               </h3>
                               <button
+                                type="button"
                                 onClick={() => setExpandedMonths(prev => ({ ...prev, [mNum]: !isExpanded }))}
-                                className={`px-2.5 py-1 text-[10px] font-black uppercase tracking-wider border-2 border-slate-950 shadow-[2px_2px_0px_0px_#000] hover:translate-x-[0.5px] hover:translate-y-[0.5px] hover:shadow-[1px_1px_0px_0px_#000] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none transition-all cursor-pointer ${
+                                className={`min-h-[36px] md:min-h-0 px-3 py-1.5 md:py-1 text-[10px] font-black uppercase tracking-wider border-2 border-slate-950 shadow-[2px_2px_0px_0px_#000] active:shadow-none transition-all cursor-pointer ${
                                   isExpanded ? "bg-rose-500 text-white" : "bg-emerald-500 text-white"
                                 }`}
                               >
@@ -7744,9 +8746,10 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                             </div>
                           </div>
 
-                          {/* Table Detail */}
+                          {/* Table Detail (Desktop) & Cards (Mobile) */}
                           {isExpanded && (
-                            <div className="overflow-x-auto">
+                            <>
+                            <div className="hidden md:block overflow-x-auto">
                             <table className="w-full text-left whitespace-nowrap min-w-[900px] border-collapse table-auto text-xs">
                               <thead>
                                 <tr className="bg-slate-800 text-white font-black uppercase text-[10px] tracking-wider border-b-2 border-slate-900">
@@ -7766,30 +8769,25 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                                 {weekRowsData.map((row) => {
                                   return (
                                     <tr key={row.week} className="hover:bg-slate-50 transition-colors border-b border-slate-300">
-                                      {/* Week column */}
                                       <td className="px-4 py-3 font-semibold text-slate-900 border-r border-slate-900 text-center bg-slate-50">
                                         Minggu ke {row.week}
                                       </td>
-                                      {/* Year column */}
                                       <td className="px-4 py-3 font-mono text-center text-slate-500 border-r border-slate-900">
                                         {selectedReportYear}
                                       </td>
-                                      {/* Month column */}
                                       <td className="px-4 py-3 text-center text-slate-600 border-r border-slate-900 font-bold">
                                         {mName}
                                       </td>
-                                      {/* Date column */}
                                       <td className="px-4 py-3 text-center font-mono text-slate-600 border-r border-slate-900">
                                         {row.startDay.toString().padStart(2, "0")} s/d {row.endDay.toString().padStart(2, "0")}
                                       </td>
-                                      
-                                      {/* Profit column */}
                                       <td className="px-4 py-3 text-right border-r border-slate-900 font-mono">
                                         <div className="flex items-center justify-end gap-2 group/profit">
                                           <span>
                                             Rp {row.profit.toLocaleString("id-ID")}
                                           </span>
                                           <button
+                                            type="button"
                                             onClick={() => handleOpenWeeklyModal({
                                               id: row.id,
                                               tahun: selectedReportYear,
@@ -7802,21 +8800,20 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                                               tanggalStart: row.startDay,
                                               tanggalEnd: row.endDay
                                             })}
-                                            className="p-1 hover:bg-slate-200 rounded border border-slate-200 transition-all opacity-30 group-hover/profit:opacity-100"
+                                            className="p-1.5 hover:bg-slate-200 rounded border border-slate-200 transition-all opacity-80 md:opacity-30 md:group-hover/profit:opacity-100 cursor-pointer"
                                             title="Edit Manual Data"
                                           >
                                             <Pencil className="w-3 h-3 text-slate-500" />
                                           </button>
                                         </div>
                                       </td>
-                                      
-                                      {/* Profit DS column */}
                                       <td className="px-4 py-3 text-right border-r border-slate-900 font-mono">
                                         <div className="flex items-center justify-end gap-2 group/profitds">
                                           <span>
                                             Rp {row.profitDS.toLocaleString("id-ID")}
                                           </span>
                                           <button
+                                            type="button"
                                             onClick={() => handleOpenWeeklyModal({
                                               id: row.id,
                                               tahun: selectedReportYear,
@@ -7829,21 +8826,20 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                                               tanggalStart: row.startDay,
                                               tanggalEnd: row.endDay
                                             })}
-                                            className="p-1 hover:bg-slate-200 rounded border border-slate-200 transition-all opacity-30 group-hover/profitds:opacity-100"
+                                            className="p-1.5 hover:bg-slate-200 rounded border border-slate-200 transition-all opacity-80 md:opacity-30 md:group-hover/profitds:opacity-100 cursor-pointer"
                                             title="Edit Manual Data"
                                           >
                                             <Pencil className="w-3 h-3 text-slate-500" />
                                           </button>
                                         </div>
                                       </td>
-                                      
-                                      {/* Total Profit column */}
                                       <td className="px-4 py-3 text-right border-r border-slate-900 font-mono font-black text-red-600 bg-emerald-50/50">
                                         <div className="flex items-center justify-end gap-2 group/total">
                                           <span>
                                             Rp {row.totalProfit.toLocaleString("id-ID")}
                                           </span>
                                           <button
+                                            type="button"
                                             onClick={() => handleOpenWeeklyModal({
                                               id: row.id,
                                               tahun: selectedReportYear,
@@ -7856,41 +8852,36 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                                               tanggalStart: row.startDay,
                                               tanggalEnd: row.endDay
                                             })}
-                                            className="p-1 hover:bg-slate-200 rounded border border-slate-200 transition-all opacity-30 group-hover/total:opacity-100"
+                                            className="p-1.5 hover:bg-slate-200 rounded border border-slate-200 transition-all opacity-80 md:opacity-30 md:group-hover/total:opacity-100 cursor-pointer"
                                             title="Edit Manual Data"
                                           >
                                             <Pencil className="w-3 h-3 text-slate-500" />
                                           </button>
                                         </div>
                                       </td>
-                                      
-                                      {/* Iklan column */}
                                       <td className="px-4 py-3 text-right border-r border-slate-900 font-mono text-slate-900">
                                         <div className="flex items-center justify-end gap-2 group/iklan">
                                           <span>
                                             Rp {row.iklan.toLocaleString("id-ID")}
                                           </span>
                                           <button
+                                            type="button"
                                             onClick={() => {
                                               setActiveTab("iklan");
                                               setSearchIklanQuery(`${row.startDay.toString().padStart(2, '0')}/${mNum.toString().padStart(2, '0')}/${selectedReportYear}`);
                                             }}
-                                            className="p-1 hover:bg-slate-200 rounded border border-slate-200 transition-all opacity-30 group-hover/iklan:opacity-100"
+                                            className="p-1.5 hover:bg-slate-200 rounded border border-slate-200 transition-all opacity-80 md:opacity-30 md:group-hover/iklan:opacity-100 cursor-pointer"
                                             title="Edit Records for this Week"
                                           >
                                             <Pencil className="w-3 h-3 text-slate-500" />
                                           </button>
                                         </div>
                                       </td>
-                                      
-                                      {/* ROI column */}
                                       <td className={`px-4 py-3 text-center border-r border-slate-900 font-mono font-bold ${
                                         row.roi > 100 ? "text-emerald-600 bg-emerald-50/25" : row.roi > 0 ? "text-indigo-600" : "text-slate-400"
                                       }`}>
                                         {row.roi.toFixed(1)}%
                                       </td>
-                                      
-                                      {/* HPP column */}
                                       <td className="px-4 py-3 text-right font-mono text-slate-500">
                                         Rp {row.hpp.toLocaleString("id-ID")}
                                       </td>
@@ -7923,7 +8914,7 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                                   </td>
                                 </tr>
 
-                                {/* Final NETT Row block styled matching user image */}
+                                {/* Final NETT Row */}
                                 <tr className="bg-emerald-950 text-white font-black text-xs border-t-2 border-slate-950">
                                   <td colSpan={4} className="px-4 py-3 bg-emerald-900 border-r border-slate-950 text-center tracking-widest uppercase font-black text-[10px]">
                                     TOTAL NET PROFIT ({mName})
@@ -7938,6 +8929,84 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                               </tbody>
                             </table>
                           </div>
+
+                          {/* Mobile Weekly Breakdown Cards */}
+                          <div className="block md:hidden p-3 space-y-3 bg-slate-50">
+                            {weekRowsData.map((row) => (
+                              <div key={row.week} className="bg-white border-2 border-slate-900 p-3 space-y-2.5">
+                                <div className="flex items-center justify-between gap-2 border-b border-slate-200 pb-2">
+                                  <div>
+                                    <span className="text-xs font-black text-slate-900 uppercase">Minggu ke {row.week}</span>
+                                    <span className="block text-[11px] font-mono text-slate-500">
+                                      Tgl {row.startDay.toString().padStart(2, "0")} s/d {row.endDay.toString().padStart(2, "0")} {mName}
+                                    </span>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenWeeklyModal({
+                                      id: row.id,
+                                      tahun: selectedReportYear,
+                                      bulan: mNum,
+                                      minggu: row.week,
+                                      profit: row.profit,
+                                      profitDS: row.profitDS,
+                                      iklan: row.iklan,
+                                      hpp: row.hpp,
+                                      tanggalStart: row.startDay,
+                                      tanggalEnd: row.endDay
+                                    })}
+                                    className="min-h-[38px] px-3 py-1 bg-slate-100 hover:bg-slate-200 border border-slate-900 text-slate-900 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Pencil className="w-3 h-3" /> Edit
+                                  </button>
+                                </div>
+                                <div className="grid grid-cols-2 gap-2 text-[11px] font-mono">
+                                  <div className="bg-slate-50 p-2 border border-slate-200">
+                                    <span className="block text-[9px] font-bold text-slate-500 uppercase">Profit Reg</span>
+                                    <span className="font-bold text-slate-900">Rp {row.profit.toLocaleString("id-ID")}</span>
+                                  </div>
+                                  <div className="bg-slate-50 p-2 border border-slate-200">
+                                    <span className="block text-[9px] font-bold text-slate-500 uppercase">Profit DS</span>
+                                    <span className="font-bold text-slate-900">Rp {row.profitDS.toLocaleString("id-ID")}</span>
+                                  </div>
+                                  <div className="bg-slate-50 p-2 border border-slate-200">
+                                    <span className="block text-[9px] font-bold text-slate-500 uppercase">Biaya Iklan</span>
+                                    <span className="font-bold text-rose-700">Rp {row.iklan.toLocaleString("id-ID")}</span>
+                                  </div>
+                                  <div className="bg-slate-50 p-2 border border-slate-200">
+                                    <span className="block text-[9px] font-bold text-slate-500 uppercase">HPP</span>
+                                    <span className="font-bold text-slate-700">Rp {row.hpp.toLocaleString("id-ID")}</span>
+                                  </div>
+                                </div>
+                                <div className="flex items-center justify-between pt-1 text-xs font-mono">
+                                  <span className="font-black text-slate-900">
+                                    Total Profit: <span className={row.totalProfit >= 0 ? "text-emerald-700" : "text-rose-700"}>Rp {row.totalProfit.toLocaleString("id-ID")}</span>
+                                  </span>
+                                  <span className={`font-black px-2 py-0.5 border border-slate-300 ${row.roi > 100 ? "bg-emerald-50 text-emerald-700" : row.roi > 0 ? "bg-indigo-50 text-indigo-700" : "bg-slate-100 text-slate-500"}`}>
+                                    ROI {row.roi.toFixed(1)}%
+                                  </span>
+                                </div>
+                              </div>
+                            ))}
+
+                            {/* Mobile Month Summary Box */}
+                            <div className="bg-slate-900 text-white p-3.5 border-2 border-slate-950 space-y-2 text-xs font-mono">
+                              <div className="font-black text-indigo-300 uppercase tracking-wider border-b border-slate-700 pb-1.5">
+                                Rekap {mName} {selectedReportYear}
+                              </div>
+                              <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                                <span className="text-slate-300">Profit Reg: <strong className="text-white">Rp {sumProfit.toLocaleString("id-ID")}</strong></span>
+                                <span className="text-slate-300">Profit DS: <strong className="text-white">Rp {sumProfitDS.toLocaleString("id-ID")}</strong></span>
+                                <span className="text-slate-300">Iklan: <strong className="text-rose-400">Rp {sumIklan.toLocaleString("id-ID")}</strong></span>
+                                <span className="text-slate-300">HPP: <strong className="text-slate-200">Rp {sumHpp.toLocaleString("id-ID")}</strong></span>
+                              </div>
+                              <div className="pt-2 border-t border-slate-700 flex items-center justify-between font-black">
+                                <span className="text-emerald-400">NETT: Rp {monthNett.toLocaleString("id-ID")}</span>
+                                <span className="text-amber-300">ROI: {monthRoi.toFixed(1)}%</span>
+                              </div>
+                            </div>
+                          </div>
+                          </>
                           )}
                         </div>
                       );
@@ -7950,55 +9019,58 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
 
           {/* Pengaturan TAB */}
           {activeTab === "pengaturan" && (
-            <section className="col-span-12 max-w-6xl mx-auto w-full pt-8 pb-12 px-4">
-              <div className="bg-white border-4 border-slate-900 flex flex-col md:flex-row min-h-[600px] overflow-hidden shadow-[12px_12px_0px_0px_#0f172a]">
+            <section className="md:col-span-12 max-w-6xl mx-auto w-full pt-1 md:pt-8 pb-8 md:pb-12 px-0 sm:px-4 min-w-0">
+              <div className="bg-white border-2 md:border-4 border-slate-900 flex flex-col md:flex-row min-h-[500px] md:min-h-[600px] overflow-hidden shadow-[4px_4px_0px_0px_#0f172a] md:shadow-[12px_12px_0px_0px_#0f172a]">
                 
                 {/* SETTINGS SIDEBAR */}
-                <div className="w-full md:w-64 border-b-4 md:border-b-0 md:border-r-4 border-slate-900 bg-slate-50 flex flex-col">
-                  <div className="p-6 border-b-4 border-slate-900 bg-white">
-                    <h2 className="text-xl font-black text-slate-900 flex items-center gap-2 uppercase tracking-widest leading-none">
-                      <Settings className="w-6 h-6" />
+                <div className="w-full md:w-64 border-b-2 md:border-b-0 md:border-r-4 border-slate-900 bg-slate-50 flex flex-col shrink-0">
+                  <div className="p-4 md:p-6 border-b-2 md:border-b-4 border-slate-900 bg-white">
+                    <h2 className="text-base md:text-xl font-black text-slate-900 flex items-center gap-2 uppercase tracking-widest leading-none">
+                      <Settings className="w-5 h-5 md:w-6 md:h-6" />
                       BACKEND
                     </h2>
-                    <p className="text-[10px] font-bold text-slate-400 mt-2 uppercase tracking-tighter">System & Database</p>
+                    <p className="text-[10px] font-bold text-slate-400 mt-1.5 uppercase tracking-tighter">System &amp; Database</p>
                   </div>
                   
-                  <nav className="flex-1 p-4 space-y-2">
+                  <nav className="p-3 md:p-4 grid grid-cols-1 sm:grid-cols-3 md:flex md:flex-col gap-2">
                     <button 
+                      type="button"
                       onClick={() => setPengaturanSubTab("sync")}
-                      className={`w-full flex items-center gap-3 px-4 py-3 border-2 font-black text-xs uppercase tracking-widest transition-all ${
+                      className={`w-full min-h-[44px] flex items-center justify-center md:justify-start gap-2.5 px-3 md:px-4 py-2.5 md:py-3 border-2 font-black text-xs uppercase tracking-wider transition-all cursor-pointer ${
                         pengaturanSubTab === "sync" 
-                        ? "bg-indigo-600 text-white border-slate-900 shadow-[4px_4px_0px_0px_#0f172a]" 
+                        ? "bg-indigo-600 text-white border-slate-900 shadow-[3px_3px_0px_0px_#0f172a]" 
                         : "bg-white text-slate-600 border-slate-200 hover:border-slate-900 hover:text-slate-900"
                       }`}
                     >
-                      <RefreshCcw className="w-4 h-4" /> DATA SYNC
+                      <RefreshCcw className="w-4 h-4 shrink-0" /> DATA SYNC
                     </button>
                     
                     <button 
+                      type="button"
                       onClick={() => setPengaturanSubTab("rules")}
-                      className={`w-full flex items-center gap-3 px-4 py-3 border-2 font-black text-xs uppercase tracking-widest transition-all ${
+                      className={`w-full min-h-[44px] flex items-center justify-center md:justify-start gap-2.5 px-3 md:px-4 py-2.5 md:py-3 border-2 font-black text-xs uppercase tracking-wider transition-all cursor-pointer ${
                         pengaturanSubTab === "rules" 
-                        ? "bg-indigo-600 text-white border-slate-900 shadow-[4px_4px_0px_0px_#0f172a]" 
+                        ? "bg-indigo-600 text-white border-slate-900 shadow-[3px_3px_0px_0px_#0f172a]" 
                         : "bg-white text-slate-600 border-slate-200 hover:border-slate-900 hover:text-slate-900"
                       }`}
                     >
-                      <Table className="w-4 h-4" /> MAPPING RULES
+                      <Table className="w-4 h-4 shrink-0" /> MAPPING RULES
                     </button>
                     
                     <button 
+                      type="button"
                       onClick={() => setPengaturanSubTab("maintenance")}
-                      className={`w-full flex items-center gap-3 px-4 py-3 border-2 font-black text-xs uppercase tracking-widest transition-all ${
+                      className={`w-full min-h-[44px] flex items-center justify-center md:justify-start gap-2.5 px-3 md:px-4 py-2.5 md:py-3 border-2 font-black text-xs uppercase tracking-wider transition-all cursor-pointer ${
                         pengaturanSubTab === "maintenance" 
-                        ? "bg-rose-600 text-white border-slate-900 shadow-[4px_4px_0px_0px_#0f172a]" 
+                        ? "bg-rose-600 text-white border-slate-900 shadow-[3px_3px_0px_0px_#0f172a]" 
                         : "bg-white text-slate-600 border-slate-200 hover:border-slate-900 hover:border-rose-900 hover:text-rose-600"
                       }`}
                     >
-                      <Wrench className="w-4 h-4" /> MAINTENANCE
+                      <Wrench className="w-4 h-4 shrink-0" /> MAINTENANCE
                     </button>
                   </nav>
                   
-                  <div className="p-4 border-t-2 border-slate-200 bg-slate-50">
+                  <div className="p-3 md:p-4 border-t-2 border-slate-200 bg-slate-50 hidden md:block mt-auto">
                     <div className="flex items-center gap-2 p-3 bg-white border-2 border-slate-200 rounded-lg">
                       <div className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></div>
                       <span className="text-[10px] font-black text-slate-500 uppercase">DB Connection Stable</span>
@@ -8007,9 +9079,9 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                 </div>
 
                 {/* SETTINGS CONTENT */}
-                <div className="flex-1 flex flex-col bg-slate-50/30">
-                  <div className="p-8 pb-4">
-                    <h3 className="text-2xl font-black text-slate-900 uppercase tracking-widest">
+                <div className="flex-1 flex flex-col bg-slate-50/30 min-w-0">
+                  <div className="p-4 md:p-8 pb-3 md:pb-4">
+                    <h3 className="text-lg sm:text-xl md:text-2xl font-black text-slate-900 uppercase tracking-wider md:tracking-widest">
                       {pengaturanSubTab === "sync" && "SINKRONISASI DATA"}
                       {pengaturanSubTab === "rules" && "AUTO MAPPING RULES"}
                       {pengaturanSubTab === "maintenance" && "DATABASE MAINTENANCE"}
@@ -8021,9 +9093,9 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                     </p>
                   </div>
 
-                  <div className="p-8 pt-4 flex-1">
+                  <div className="p-4 md:p-8 pt-2 md:pt-4 flex-1">
                     {pengaturanSubTab === "sync" && (
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                         {/* STOK CARD */}
                         <div className="bg-white border-2 border-slate-900 p-6 shadow-[6px_6px_0px_0px_#0f172a]">
                           <div className="flex items-center gap-3 mb-4">
@@ -8446,6 +9518,13 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
         onClose={() => setIsSupplierExportModalOpen(false)}
         products={products}
         productStats={productStats}
+      />
+
+      <DsHppModal
+        isOpen={isDsHppModalOpen}
+        onClose={() => setIsDsHppModalOpen(false)}
+        catalog={dsHppCatalog}
+        onSaveCatalog={handleSaveDsHppCatalog}
       />
 
       <ProgressModals

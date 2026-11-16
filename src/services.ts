@@ -397,6 +397,23 @@ export async function updateBranding(settings: BrandingSettings) {
   triggerFetch('/api/settings/branding');
 }
 
+export async function fetchDsHppCatalog(): Promise<any[] | null> {
+  try {
+    const data = await fetchApi('/api/ds-hpp-catalog');
+    return Array.isArray(data) && data.length > 0 ? data : null;
+  } catch (err) {
+    console.warn('Failed to fetch DS HPP catalog from server:', err);
+    return null;
+  }
+}
+
+export async function saveDsHppCatalog(items: any[]) {
+  await fetchApi('/api/ds-hpp-catalog', {
+    method: 'POST',
+    body: JSON.stringify({ items }),
+  });
+}
+
 export async function deleteAllProducts() {
   await fetchApi('/api/products', { method: 'DELETE' });
   queryClient.invalidateQueries({ queryKey: ["products"] });

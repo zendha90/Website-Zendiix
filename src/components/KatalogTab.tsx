@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from "react";
+import React, { useState, useMemo, useRef } from "react";
 import { 
   BookOpen, 
   Search, 
@@ -181,6 +181,8 @@ export function KatalogTab({ products }: KatalogTabProps) {
   const [saving, setSaving] = useState(false);
   const [successMsg, setSuccessMsg] = useState("");
   const [errorMsg, setErrorMsg] = useState("");
+  const [showCategoryInfo, setShowCategoryInfo] = useState(false);
+  const editPanelRef = useRef<HTMLDivElement>(null);
 
   // Sort direction
   const [sortKey, setSortKey] = useState<"name" | "variants">("name");
@@ -338,6 +340,12 @@ export function KatalogTab({ products }: KatalogTabProps) {
 
     setSuccessMsg("");
     setErrorMsg("");
+
+    if (typeof window !== "undefined" && window.innerWidth < 1024) {
+      setTimeout(() => {
+        editPanelRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }, 80);
+    }
   };
 
   const handleApplyGlobalPrice = () => {
@@ -451,14 +459,14 @@ export function KatalogTab({ products }: KatalogTabProps) {
   };
 
   return (
-    <section className="col-span-12 min-h-[500px] pt-8 min-w-0">
-      <div className="bg-white border-2 border-slate-900 flex flex-col min-h-[500px] overflow-hidden shadow-[8px_8px_0px_0px_#0f172a]">
+    <section className="md:col-span-12 min-h-[500px] pt-1 md:pt-8 min-w-0">
+      <div className="bg-white border-2 border-slate-900 flex flex-col min-h-[500px] overflow-hidden shadow-[4px_4px_0px_0px_#0f172a] md:shadow-[8px_8px_0px_0px_#0f172a]">
         
         {/* HEADER */}
-        <div className="p-6 border-b-2 border-slate-900 flex flex-col md:flex-row md:items-center justify-between gap-4 shrink-0 bg-slate-50">
-          <div>
-            <h2 className="text-xl font-black text-slate-900 flex items-center gap-2 uppercase tracking-widest">
-              <BookOpen className="w-6 h-6 border-2 border-slate-900 bg-indigo-100 p-0.5 shadow-[2px_2px_0px_0px_#0f172a]" />
+        <div className="p-4 md:p-6 border-b-2 border-slate-900 flex flex-col md:flex-row md:items-center justify-between gap-4 shrink-0 bg-slate-50">
+          <div className="min-w-0">
+            <h2 className="text-lg md:text-xl font-black text-slate-900 flex items-center gap-2 uppercase tracking-wider md:tracking-widest">
+              <BookOpen className="w-6 h-6 border-2 border-slate-900 bg-indigo-100 p-0.5 shadow-[2px_2px_0px_0px_#0f172a] shrink-0" />
               Katalog & Spesifikasi Seri
             </h2>
             <p className="text-xs text-slate-500 font-bold mt-1 uppercase tracking-wider">
@@ -466,15 +474,15 @@ export function KatalogTab({ products }: KatalogTabProps) {
             </p>
           </div>
           
-          <div className="flex flex-wrap gap-4">
-            <div className="relative">
+          <div className="flex flex-col sm:flex-row flex-wrap gap-2.5 md:gap-4 w-full md:w-auto">
+            <div className="relative w-full sm:w-64">
               <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
                 placeholder="CARI SERI / WARNA..."
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                className="pl-10 pr-4 py-2 bg-white border-2 border-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 text-xs font-bold uppercase tracking-widest w-64 shadow-[2px_2px_0px_0px_#0f172a]"
+                className="pl-10 pr-4 py-2.5 min-h-[44px] bg-white border-2 border-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 text-xs font-bold uppercase tracking-widest w-full shadow-[2px_2px_0px_0px_#0f172a]"
               />
             </div>
             
@@ -482,7 +490,7 @@ export function KatalogTab({ products }: KatalogTabProps) {
               onClick={() => {
                 setSortKey(sortKey === "name" ? "variants" : "name");
               }}
-              className="px-4 py-2 bg-white border-2 border-slate-900 hover:bg-slate-50 font-black text-xs uppercase tracking-widest flex items-center gap-2 shadow-[2px_2px_0px_0px_#0f172a]"
+              className="w-full sm:w-auto justify-center px-4 py-2.5 min-h-[44px] bg-white border-2 border-slate-900 hover:bg-slate-50 font-black text-xs uppercase tracking-widest flex items-center gap-2 shadow-[2px_2px_0px_0px_#0f172a]"
             >
               <ArrowUpDown className="w-4 h-4" />
               Urut: {sortKey === "name" ? "NAMA SERI" : "JUMLAH PRODUK"}
@@ -493,16 +501,16 @@ export function KatalogTab({ products }: KatalogTabProps) {
         <div className="grid grid-cols-1 lg:grid-cols-12 divide-y-2 lg:divide-y-0 lg:divide-x-2 divide-slate-900 flex-1">
           
           {/* CATALOG LIST PANEL */}
-          <div className="lg:col-span-8 p-6 overflow-x-auto min-w-0">
+          <div className="lg:col-span-8 p-3.5 sm:p-4 md:p-6 min-w-0">
             {filteredSeries.length === 0 ? (
-              <div className="text-center py-20 bg-slate-50 border-2 border-dashed border-slate-300 rounded-xl">
+              <div className="text-center py-14 md:py-20 bg-slate-50 border-2 border-dashed border-slate-300 rounded-xl px-4">
                 <Layers className="w-12 h-12 text-slate-300 mx-auto mb-3" />
                 <p className="text-sm font-black text-slate-400 uppercase tracking-widest">
                   Tidak Ada Seri Katalog yang Ditemukan
                 </p>
               </div>
             ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 pb-6">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 md:gap-6 pb-4 md:pb-6">
                 {filteredSeries.map((s) => {
                   const rp = s.representativeProduct;
                   const hasSpec = rp.imageUrl || rp.durasi || rp.diameter || rp.gDia;
@@ -628,7 +636,7 @@ export function KatalogTab({ products }: KatalogTabProps) {
 
                       <button
                         onClick={() => handleEditClick(s)}
-                        className="w-full mt-2 py-2 bg-slate-900 hover:bg-slate-800 text-white flex items-center justify-center gap-2 font-black uppercase text-xs tracking-widest transition-colors cursor-pointer"
+                        className="w-full mt-2 py-2.5 min-h-[44px] bg-slate-900 hover:bg-slate-800 text-white flex items-center justify-center gap-2 font-black uppercase text-xs tracking-widest transition-colors cursor-pointer"
                       >
                         <Pencil className="w-3.5 h-3.5" />
                         Ubah Spesifikasi Seri
@@ -641,31 +649,32 @@ export function KatalogTab({ products }: KatalogTabProps) {
           </div>
 
           {/* EDIT FORM SIDEBAR */}
-          <div className="lg:col-span-4 p-6 bg-slate-50 min-h-[400px]">
+          <div ref={editPanelRef} className="lg:col-span-4 p-3.5 sm:p-4 md:p-6 bg-slate-50 min-h-[320px] md:min-h-[400px] min-w-0">
             {editingSeries ? (
-              <div className="sticky top-6">
-                <div className="flex items-center justify-between border-b-2 border-slate-900 pb-3 mb-6">
-                  <div>
+              <div className="lg:sticky lg:top-6">
+                <div className="flex items-center justify-between gap-2 border-b-2 border-slate-900 pb-3 mb-5 md:mb-6">
+                  <div className="min-w-0">
                     <span className="text-[9px] font-black text-indigo-600 uppercase tracking-widest block mb-0.5">
                       SEMPURNAKAN PRODUK CATALOG
                     </span>
-                    <h3 className="font-black text-base text-slate-900 uppercase tracking-wide">
+                    <h3 className="font-black text-base text-slate-900 uppercase tracking-wide break-words">
                       Edit {editingSeries.seriesName}
                     </h3>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 shrink-0">
                     <a
                       href={`/?product=${encodeURIComponent(editingSeries.seriesName)}`}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="p-1.5 border-2 border-slate-900 bg-white hover:bg-indigo-50 text-indigo-600 shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] hover:shadow-[1px_1px_0px_0px_rgba(0,0,0,1)] hover:translate-x-[1px] hover:translate-y-[1px] transition-all cursor-pointer flex items-center justify-center"
+                      className="p-2 min-w-[40px] min-h-[40px] border-2 border-slate-900 bg-white hover:bg-indigo-50 text-indigo-600 shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] hover:shadow-[1px_1px_0px_0px_rgba(0,0,0,1)] hover:translate-x-[1px] hover:translate-y-[1px] transition-all cursor-pointer flex items-center justify-center"
                       title="Lihat Produk di Web (New Tab)"
                     >
                       <ExternalLink className="w-4 h-4" />
                     </a>
                     <button
+                      type="button"
                       onClick={() => setEditingSeries(null)}
-                      className="p-1.5 border-2 border-slate-900 bg-white hover:bg-red-50 text-slate-900 shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] hover:shadow-[1px_1px_0px_0px_rgba(0,0,0,1)] hover:translate-x-[1px] hover:translate-y-[1px] transition-all cursor-pointer flex items-center justify-center"
+                      className="p-2 min-w-[40px] min-h-[40px] border-2 border-slate-900 bg-white hover:bg-red-50 text-slate-900 shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] hover:shadow-[1px_1px_0px_0px_rgba(0,0,0,1)] hover:translate-x-[1px] hover:translate-y-[1px] transition-all cursor-pointer flex items-center justify-center"
                       title="Tutup"
                     >
                       <X className="w-4 h-4" />
@@ -674,19 +683,19 @@ export function KatalogTab({ products }: KatalogTabProps) {
                 </div>
 
                 <form onSubmit={handleSaveSpesifikasi} className="space-y-4">
-                   <div className="space-y-2 bg-white p-4 border-2 border-slate-900 rounded-xl shadow-[2px_2px_0px_0px_#0f172a]">
+                   <div className="space-y-2 bg-white p-3.5 md:p-4 border-2 border-slate-900 rounded-xl shadow-[2px_2px_0px_0px_#0f172a]">
                      <label className="block text-[10px] font-black text-slate-900 uppercase tracking-widest leading-none border-b border-neutral-100 pb-1.5 mb-1">
                        Foto Utama Seri (Bisa Lebih Dari 1)
                      </label>
-                     <div className="flex gap-2">
+                     <div className="flex flex-col sm:flex-row gap-2">
                        <input
                          type="text"
                          value={imageUrl}
                          onChange={(e) => setImageUrl(e.target.value)}
-                         className="flex-1 px-3 py-2 bg-white border-2 border-slate-900 focus:outline-none focus:ring-4 focus:ring-indigo-500/20 text-xs font-mono"
+                         className="flex-1 min-w-0 px-3 py-2.5 min-h-[42px] bg-white border-2 border-slate-900 focus:outline-none focus:ring-4 focus:ring-indigo-500/20 text-xs font-mono"
                          placeholder="Paste URL (pisahkan dengan koma jika lebih dari 1)"
                        />
-                       <label className="flex items-center justify-center border-2 border-slate-900 bg-white hover:bg-slate-100 cursor-pointer px-3 text-[10px] font-black uppercase text-slate-800 transition-colors shrink-0">
+                       <label className="flex items-center justify-center border-2 border-slate-900 bg-white hover:bg-slate-100 cursor-pointer px-3 py-2.5 min-h-[42px] text-[10px] font-black uppercase text-slate-800 transition-colors shrink-0">
                          <span>Upload Files</span>
                          <input
                            type="file"
@@ -709,10 +718,10 @@ export function KatalogTab({ products }: KatalogTabProps) {
                                <button
                                  type="button"
                                  onClick={() => handleRemoveImageAtIndex(imageUrl, idx, setImageUrl)}
-                                 className="absolute top-0.5 right-0.5 bg-red-600 hover:bg-red-700 text-white rounded-full p-0.5 shadow-md flex items-center justify-center"
+                                 className="absolute top-0.5 right-0.5 bg-red-600 hover:bg-red-700 text-white rounded-full p-1 shadow-md flex items-center justify-center"
                                  title="Hapus"
                                >
-                                 <X className="w-2.5 h-2.5 font-bold" />
+                                 <X className="w-3 h-3 font-bold" />
                                </button>
                                <span className="absolute bottom-0 left-0 right-0 bg-slate-950/70 text-[8px] text-white font-black text-center py-0.5">
                                  #{idx + 1}
@@ -744,19 +753,19 @@ export function KatalogTab({ products }: KatalogTabProps) {
                            return (
                              <div key={color} className="p-3 border-2 border-slate-200 bg-slate-50 flex flex-col gap-2 rounded-lg relative">
                                
-                               <div className="flex items-center justify-between">
+                               <div className="flex items-center justify-between gap-2 flex-wrap">
                                  {/* Color title with preview swatch */}
-                                 <div className="flex items-center gap-2">
+                                 <div className="flex items-center gap-2 min-w-0">
                                    <div 
                                      className="w-5 h-5 rounded-full border border-slate-900 shadow-sm shrink-0" 
                                      style={{ backgroundColor: getColorHex(color) }}
                                    />
-                                   <span className="text-[10px] font-black text-slate-800 uppercase tracking-wider">{color}</span>
+                                   <span className="text-[10px] font-black text-slate-800 uppercase tracking-wider truncate">{color}</span>
                                  </div>
 
                                  {/* File Upload Trigger */}
                                  <div className="flex items-center gap-1.5">
-                                   <label className="border border-slate-900 bg-white hover:bg-slate-100 cursor-pointer py-1 px-2.5 text-[9px] font-black uppercase text-slate-800 transition-colors">
+                                   <label className="border border-slate-900 bg-white hover:bg-slate-100 cursor-pointer py-1.5 px-2.5 min-h-[34px] flex items-center text-[9px] font-black uppercase text-slate-800 transition-colors">
                                      <span>+ Upload Gambar</span>
                                      <input
                                        type="file"
@@ -774,7 +783,7 @@ export function KatalogTab({ products }: KatalogTabProps) {
                                        onClick={() => {
                                          setColorImages(prev => ({ ...prev, [color]: "" }));
                                        }}
-                                       className="border border-red-900 bg-red-50 hover:bg-red-100 text-red-950 px-2 py-1 text-[9px] font-black uppercase"
+                                       className="border border-red-900 bg-red-50 hover:bg-red-100 text-red-950 px-2 py-1.5 min-h-[34px] text-[9px] font-black uppercase"
                                      >
                                        Reset Semua
                                      </button>
@@ -789,7 +798,7 @@ export function KatalogTab({ products }: KatalogTabProps) {
                                  onChange={(e) => {
                                    setColorImages(prev => ({ ...prev, [color]: e.target.value }));
                                  }}
-                                 className="w-full px-2 py-1 bg-white border border-slate-300 text-[10px] font-mono"
+                                 className="w-full px-2.5 py-2 bg-white border border-slate-300 text-[10px] font-mono"
                                  placeholder="Paste URL (pisah dengan koma jika > 1)"
                                />
 
@@ -797,14 +806,14 @@ export function KatalogTab({ products }: KatalogTabProps) {
                                <div className="flex flex-wrap gap-1.5 p-1.5 bg-white border border-slate-200 rounded min-h-[44px]">
                                  {specImgArray.length > 0 ? (
                                    specImgArray.map((imgSrc, sIdx) => (
-                                     <div key={sIdx} className="relative w-10 h-10 border border-slate-700 rounded overflow-hidden group">
+                                     <div key={sIdx} className="relative w-12 h-12 border border-slate-700 rounded overflow-hidden group">
                                        <img src={imgSrc} alt={`${color} ${sIdx}`} className="w-full h-full object-cover" loading="lazy" />
                                        <button
                                          type="button"
                                          onClick={() => handleRemoveImageAtIndex(specificImg, sIdx, (newVal) => {
                                            setColorImages(prev => ({ ...prev, [color]: newVal }));
                                          })}
-                                         className="absolute top-0 right-0 bg-red-600 text-white rounded-full p-0.5 hover:bg-red-700 shadow-sm flex items-center justify-center scale-75"
+                                         className="absolute top-0.5 right-0.5 bg-red-600 text-white rounded-full p-1 hover:bg-red-700 shadow-sm flex items-center justify-center"
                                          title="Hapus gambar ini"
                                        >
                                          <X className="w-2.5 h-2.5" />
@@ -849,9 +858,16 @@ export function KatalogTab({ products }: KatalogTabProps) {
                           <label className="text-[10px] font-black text-slate-700 uppercase tracking-widest leading-none">
                             Kategori Kustom (Custom Filters)
                           </label>
-                          <div className="group relative cursor-help">
-                            <Info className="w-3 h-3 text-indigo-500" />
-                            <div className="absolute bottom-full left-1/2 -translate-x-1/2 mb-1.5 hidden group-hover:block w-52 bg-slate-950 p-2 text-[8px] text-white font-bold leading-normal rounded shadow-md z-20">
+                          <div className="group relative">
+                            <button
+                              type="button"
+                              onClick={() => setShowCategoryInfo(prev => !prev)}
+                              aria-label="Info Kategori Kustom"
+                              className="p-1.5 -m-1 text-indigo-500 hover:text-indigo-700 flex items-center justify-center cursor-pointer"
+                            >
+                              <Info className="w-3.5 h-3.5" />
+                            </button>
+                            <div className={`absolute bottom-full left-1/2 -translate-x-1/2 mb-1.5 w-52 bg-slate-950 p-2 text-[9px] text-white font-bold leading-normal rounded shadow-md z-20 ${showCategoryInfo ? 'block' : 'hidden group-hover:block'}`}>
                               Pisahkan beberapa kategori dengan koma (contoh: Natural, Best Seller, New). Tombol filter akan langsung aktif di toko!
                             </div>
                           </div>
@@ -917,8 +933,8 @@ export function KatalogTab({ products }: KatalogTabProps) {
                         <p className="text-[9px] text-slate-400 font-bold leading-normal">
                           Ketik harga di sini lalu klik tombol untuk menyalin harga ini ke semua varian produk dalam seri ini.
                         </p>
-                        <div className="flex gap-2">
-                          <div className="relative flex-1">
+                        <div className="flex flex-col sm:flex-row gap-2">
+                          <div className="relative flex-1 min-w-0">
                             <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400">
                               Rp
                             </span>
@@ -926,14 +942,14 @@ export function KatalogTab({ products }: KatalogTabProps) {
                               type="number"
                               value={hargaJualGlobal}
                               onChange={(e) => setHargaJualGlobal(e.target.value)}
-                              className="w-full pl-9 pr-3 py-2.5 bg-slate-50 border-2 border-slate-900 focus:border-indigo-600 focus:bg-white focus:outline-none text-xs font-mono font-bold rounded-lg shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] focus:shadow-[3px_3px_0px_0px_rgba(99,102,241,1)] transition-all"
+                              className="w-full pl-9 pr-3 py-2.5 min-h-[44px] bg-slate-50 border-2 border-slate-900 focus:border-indigo-600 focus:bg-white focus:outline-none text-xs font-mono font-bold rounded-lg shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] focus:shadow-[3px_3px_0px_0px_rgba(99,102,241,1)] transition-all"
                               placeholder="Contoh: 150000"
                             />
                           </div>
                           <button
                             type="button"
                             onClick={handleApplyGlobalPrice}
-                            className="px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-[10px] uppercase tracking-wider rounded-lg border-2 border-slate-900 shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] hover:-translate-y-[1px] active:translate-y-[1px] transition-all cursor-pointer"
+                            className="px-3 py-2.5 min-h-[44px] bg-emerald-600 hover:bg-emerald-700 text-white font-black text-[10px] uppercase tracking-wider rounded-lg border-2 border-slate-900 shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] hover:-translate-y-[1px] active:translate-y-[1px] transition-all cursor-pointer shrink-0"
                           >
                             Terapkan ke Semua
                           </button>
@@ -950,16 +966,16 @@ export function KatalogTab({ products }: KatalogTabProps) {
                             if (!prod.id) return null;
                             const priceVal = hargaJualVarian[prod.id] || "";
                             return (
-                              <div key={prod.id} className="flex items-center justify-between p-2.5 bg-slate-50 border border-slate-200 rounded-lg gap-3">
-                                <div className="min-w-0">
+                              <div key={prod.id} className="flex items-center justify-between p-2.5 bg-slate-50 border border-slate-200 rounded-lg gap-2.5">
+                                <div className="min-w-0 flex-1">
                                   <span className="block text-[10px] font-black text-slate-800 uppercase truncate">
                                     {prod.namaBarang}
                                   </span>
-                                  <span className="block text-[8px] font-bold text-slate-400 uppercase tracking-wider mt-0.5">
+                                  <span className="block text-[8px] font-bold text-slate-400 uppercase tracking-wider mt-0.5 truncate">
                                     SKU: {prod.kodeBarang} | Supplier: {prod.supplier || "-"}
                                   </span>
                                 </div>
-                                <div className="relative w-36 shrink-0">
+                                <div className="relative w-28 sm:w-36 shrink-0">
                                   <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[10px] font-bold text-slate-400">
                                     Rp
                                   </span>
@@ -972,7 +988,7 @@ export function KatalogTab({ products }: KatalogTabProps) {
                                         [prod.id!]: e.target.value
                                       }));
                                     }}
-                                    className="w-full pl-8 pr-2 py-1.5 bg-white border-2 border-slate-300 focus:border-indigo-600 focus:outline-none text-[11px] font-mono font-bold rounded"
+                                    className="w-full pl-8 pr-2 py-1.5 min-h-[38px] bg-white border-2 border-slate-300 focus:border-indigo-600 focus:outline-none text-[11px] font-mono font-bold rounded"
                                     placeholder="0"
                                   />
                                 </div>
@@ -1160,7 +1176,7 @@ export function KatalogTab({ products }: KatalogTabProps) {
                       </div>
 
                       {/* Rating & reviews */}
-                      <div className="grid grid-cols-2 gap-3 pt-2">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
                         <div className="space-y-1.5">
                           <label className="block text-[10px] font-black text-slate-700 uppercase tracking-widest leading-none">
                             Rating Manual (1-5)
@@ -1215,7 +1231,7 @@ export function KatalogTab({ products }: KatalogTabProps) {
                   <button
                     type="submit"
                     disabled={saving}
-                    className="w-full py-4 bg-indigo-600 text-white font-black uppercase tracking-widest text-xs border-2 border-slate-900 shadow-[4px_4px_0px_0px_#0f172a] hover:translate-y-[1px] hover:translate-x-[1px] hover:shadow-[3px_3px_0px_0px_#0f172a] active:translate-y-[3px] active:translate-x-[3px] active:shadow-none transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                    className="w-full py-4 min-h-[48px] bg-indigo-600 text-white font-black uppercase tracking-widest text-xs border-2 border-slate-900 shadow-[4px_4px_0px_0px_#0f172a] hover:translate-y-[1px] hover:translate-x-[1px] hover:shadow-[3px_3px_0px_0px_#0f172a] active:translate-y-[3px] active:translate-x-[3px] active:shadow-none transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     {saving ? "Menyimpan Ke Database..." : "Simpan & Terapkan Seri"}
                   </button>
