@@ -7,6 +7,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { db } from './src/db';
 import { products, incomingGoods, sales, salesDs, iklan, weeklySales, storefrontBanners, settings, reviews } from './src/db/schema';
 import { eq, desc, sql, and, ne, inArray } from 'drizzle-orm';
+import { GoogleGenAI, Type } from '@google/genai';
 
 // Global process listeners to prevent unhandled rejection crashes (essential for low max_user_connections database issues)
 process.on('unhandledRejection', (reason, promise) => {
@@ -67,6 +68,10 @@ const app = express();
       }
     ],
     dsHppCatalog: null,
+    shopeeAnalytics: {
+      periods: [],
+      masterCogs: [],
+    },
     reviews: [
       {
         id: "rev-1",
@@ -153,6 +158,16 @@ const app = express();
         }
         if (parsed.dsHppCatalog !== undefined) {
           fallbackData.dsHppCatalog = parsed.dsHppCatalog;
+        }
+        if (parsed.shopeeAnalytics && typeof parsed.shopeeAnalytics === 'object') {
+          fallbackData.shopeeAnalytics = {
+            periods: Array.isArray(parsed.shopeeAnalytics.periods)
+              ? parsed.shopeeAnalytics.periods
+              : [],
+            masterCogs: Array.isArray(parsed.shopeeAnalytics.masterCogs)
+              ? parsed.shopeeAnalytics.masterCogs
+              : [],
+          };
         }
       } else {
         saveFallbackData();
@@ -2348,6 +2363,276 @@ FROM products p;
       }
     }
     next();
+  });
+
+  // ============================================================================
+  // SHOPEE ANALYTICS BACKEND API & GEMINI AI INSIGHTS ROUTES
+  // ============================================================================
+  function ensureShopeeAnalyticsStore() {
+    if (!fallbackData.shopeeAnalytics || typeof fallbackData.shopeeAnalytics !== 'object') {
+      fallbackData.shopeeAnalytics = { periods: [], masterCogs: [] };
+    }
+    if (!Array.isArray(fallbackData.shopeeAnalytics.periods)) {
+      fallbackData.shopeeAnalytics.periods = [];
+    }
+    if (!Array.isArray(fallbackData.shopeeAnalytics.masterCogs)) {
+      fallbackData.shopeeAnalytics.masterCogs = [];
+    }
+    return fallbackData.shopeeAnalytics;
+  }
+
+  app.get('/api/shopee-analytics/periods', (_req, res) => {
+    const store = ensureShopeeAnalyticsStore();
+    const sorted = [...store.periods].sort((a: any, b: any) =>
+      String(a.periodId || '').localeCompare(String(b.periodId || ''))
+    );
+    res.json({ periods: sorted, count: sorted.length });
+  });
+
+  const handleImportShopeePeriod = (req: express.Request, res: express.Response) => {
+    const store = ensureShopeeAnalyticsStore();
+    const body = req.body || {};
+    const incomingPeriod = body.period || body;
+    const overwrite = Boolean(body.overwrite);
+
+    if (!incomingPeriod || !incomingPeriod.periodId || typeof incomingPeriod.periodId !== 'string') {
+      return res.status(400).json({
+        error: 'Payload periode tidak valid: field periodId wajib diisi.',
+      });
+    }
+
+    const periodId = String(incomingPeriod.periodId).trim();
+    const existingIdx = store.periods.findIndex((p: any) => p.periodId === periodId);
+
+    if (existingIdx >= 0 && !overwrite) {
+      return res.status(409).json({
+        code: 'DUPLICATE_PERIOD',
+        error: `Periode ${periodId} sudah tersimpan di backend. Konfirmasi overwrite untuk menimpa data.`,
+        periodId,
+      });
+    }
+
+    const record = {
+      ...incomingPeriod,
+      periodId,
+      source: 'backend',
+      updatedAt: new Date().toISOString(),
+    };
+
+    if (existingIdx >= 0) {
+      store.periods[existingIdx] = record;
+    } else {
+      store.periods.push(record);
+    }
+    saveFallbackData();
+
+    return res.status(existingIdx >= 0 ? 200 : 201).json({
+      ok: true,
+      overwritten: existingIdx >= 0,
+      period: record,
+    });
+  };
+
+  app.post('/api/shopee-analytics/periods/import', handleImportShopeePeriod);
+  app.post('/api/shopee-analytics/reports/monthly-upload', handleImportShopeePeriod);
+
+  app.delete('/api/shopee-analytics/periods/:periodId', (req, res) => {
+    const store = ensureShopeeAnalyticsStore();
+    const periodId = decodeURIComponent(String(req.params.periodId || '')).trim();
+    const before = store.periods.length;
+    store.periods = store.periods.filter((p: any) => p.periodId !== periodId);
+    if (store.periods.length === before) {
+      return res.status(404).json({ error: `Periode ${periodId} tidak ditemukan.` });
+    }
+    saveFallbackData();
+    return res.json({ ok: true, deletedPeriodId: periodId });
+  });
+
+  app.get('/api/shopee-analytics/master-cogs', (_req, res) => {
+    const store = ensureShopeeAnalyticsStore();
+    res.json({ masterCogs: store.masterCogs, count: store.masterCogs.length });
+  });
+
+  app.put('/api/shopee-analytics/master-cogs/sync', (req, res) => {
+    const store = ensureShopeeAnalyticsStore();
+    const items = Array.isArray(req.body?.items)
+      ? req.body.items
+      : Array.isArray(req.body)
+      ? req.body
+      : null;
+
+    if (!items) {
+      return res.status(400).json({ error: 'Payload master-cogs tidak valid: array items diperlukan.' });
+    }
+
+    const sanitized = items
+      .filter((item: any) => item && (item.sku || item.productName))
+      .map((item: any) => ({
+        id: String(item.id || item.sku || item.productName).toUpperCase(),
+        sku: String(item.sku || item.id || '').trim(),
+        parentSku: String(item.parentSku || item.sku || '').trim(),
+        productName: String(item.productName || item.sku || '').trim(),
+        category: String(item.category || 'Umum').trim(),
+        sellingPrice: Math.max(0, Math.round(Number(item.sellingPrice) || 0)),
+        hpp: Math.max(0, Math.round(Number(item.hpp) || 0)),
+        updatedAt: String(item.updatedAt || new Date().toISOString()),
+      }));
+
+    store.masterCogs = sanitized;
+    saveFallbackData();
+    return res.json({ ok: true, count: sanitized.length });
+  });
+
+  app.post('/api/shopee-analytics/ai-insights', async (req, res) => {
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey || !apiKey.trim()) {
+      return res.status(500).json({
+        error: 'GEMINI_API_KEY belum dikonfigurasi pada environment server. Tambahkan secret GEMINI_API_KEY untuk menggunakan AI Financial Analyst.',
+      });
+    }
+
+    const { activePeriod, previousPeriod, allPeriodsSummary } = req.body || {};
+    if (!activePeriod || typeof activePeriod !== 'object') {
+      return res.status(400).json({
+        error: 'Data periode aktif wajib dikirim untuk dianalisis.',
+      });
+    }
+
+    try {
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      });
+
+      const topProducts = Array.isArray(activePeriod.products)
+        ? [...activePeriod.products]
+            .sort((a: any, b: any) => Number(b.gmv || 0) - Number(a.gmv || 0))
+            .slice(0, 15)
+            .map((p: any) => ({
+              sku: p.sku,
+              nama: p.productName,
+              kategori: p.category,
+              terjual: p.unitsSold,
+              omzet: p.gmv,
+              totalHpp: p.totalHpp,
+              estMarginPersen: Number(Number(p.marginPercent || 0).toFixed(2)),
+              statusHpp: p.matchedStatus,
+            }))
+        : [];
+
+      const lowMarginProducts = Array.isArray(activePeriod.products)
+        ? [...activePeriod.products]
+            .filter((p: any) => Number(p.unitsSold || 0) > 0)
+            .sort((a: any, b: any) => Number(a.marginPercent || 0) - Number(b.marginPercent || 0))
+            .slice(0, 6)
+            .map((p: any) => ({
+              sku: p.sku,
+              nama: p.productName,
+              estMarginPersen: Number(Number(p.marginPercent || 0).toFixed(2)),
+              omzet: p.gmv,
+            }))
+        : [];
+
+      const analysisPayload = {
+        periodeAktif: {
+          label: activePeriod.label,
+          totalGmv: activePeriod.totalGmv,
+          netIncomeDiterima: activePeriod.netIncome,
+          totalPotonganShopee: activePeriod.totalDeductions,
+          totalHppModal: activePeriod.totalCogs,
+          biayaIklan: activePeriod.adSpend,
+          labaBersih: activePeriod.netProfit,
+          marginLabaPersen: activePeriod.profitMargin,
+          roas: activePeriod.roas,
+          statistikToko: activePeriod.shopStats,
+          performaIklan: activePeriod.ads,
+          rincianPotongan: activePeriod.incomeBreakdown,
+        },
+        periodeSebelumnya: previousPeriod
+          ? {
+              label: previousPeriod.label,
+              totalGmv: previousPeriod.totalGmv,
+              netIncome: previousPeriod.netIncome,
+              netProfit: previousPeriod.netProfit,
+              profitMargin: previousPeriod.profitMargin,
+              roas: previousPeriod.roas,
+              adSpend: previousPeriod.adSpend,
+            }
+          : null,
+        trenHistorisRingkas: Array.isArray(allPeriodsSummary) ? allPeriodsSummary.slice(-6) : [],
+        top15Produk: topProducts,
+        produkMarginTerendah: lowMarginProducts,
+      };
+
+      const prompt = `Anda adalah analis keuangan e-commerce Shopee senior (Bahasa Indonesia).
+Analisis data performa toko berikut secara tajam, akurat, dan berbasis angka nyata dari JSON di bawah (jangan mengarang angka di luar data):
+
+${JSON.stringify(analysisPayload, null, 2)}
+
+Berikan:
+1. ringkasanEksekutif: 2-3 kalimat ringkasan kondisi profitabilitas, efisiensi potongan Shopee, dan iklan.
+2. skorKesehatan: Nilai skor singkat misalnya "82/100 - Sehat & Bertumbuh" atau "61/100 - Perlu Optimasi Margin".
+3. temuanKritis: 3-4 poin temuan berbasis angka (potongan admin/layanan, ROAS, konversi, atau SKU yang belum punya HPP).
+4. aksiPrioritas: 3 rekomendasi aksi konkret dengan judul, estimasi dampak bisnis, dan langkah eksekusi.
+5. optimasiIklan: 2-3 saran taktis terkait ROAS, CIR, CPC, dan alokasi budget iklan Shopee.
+6. strategiProduk: 2-3 saran terkait SKU terlaris, bundling, atau penyesuaian harga SKU bermargin tipis.`;
+
+      const modelName = 'gemini-4-hydrogen';
+      const response = await ai.models.generateContent({
+        model: modelName,
+        contents: prompt,
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              ringkasanEksekutif: { type: Type.STRING },
+              skorKesehatan: { type: Type.STRING },
+              temuanKritis: { type: Type.ARRAY, items: { type: Type.STRING } },
+              aksiPrioritas: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    judul: { type: Type.STRING },
+                    dampak: { type: Type.STRING },
+                    langkah: { type: Type.STRING },
+                  },
+                  required: ['judul', 'dampak', 'langkah'],
+                },
+              },
+              optimasiIklan: { type: Type.ARRAY, items: { type: Type.STRING } },
+              strategiProduk: { type: Type.ARRAY, items: { type: Type.STRING } },
+            },
+            required: [
+              'ringkasanEksekutif',
+              'skorKesehatan',
+              'temuanKritis',
+              'aksiPrioritas',
+              'optimasiIklan',
+              'strategiProduk',
+            ],
+          },
+        },
+      });
+
+      const rawText = response.text || '';
+      const parsedJson = JSON.parse(rawText);
+      return res.json({
+        ...parsedJson,
+        generatedAt: new Date().toISOString(),
+        model: modelName,
+      });
+    } catch (err: any) {
+      console.error('[Shopee Analytics AI Error]', err);
+      return res.status(500).json({
+        error: err?.message || 'Gagal menghasilkan analisis AI dari Gemini API.',
+      });
+    }
   });
 
   async function startServer() {

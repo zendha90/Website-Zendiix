@@ -42,7 +42,8 @@ import {
   ChevronUp,
   CheckCircle2,
   Percent,
-  Tag
+  Tag,
+  BarChart3
 } from "lucide-react";
 import {
   subscribeToProducts,
@@ -153,6 +154,7 @@ import {
   analyzeDsHpp,
   computeRecommendedInputHpp,
 } from "./utils/dsHppCatalog";
+import { ShopeeAnalyticsApp } from "./components/shopee-analytics/ShopeeAnalyticsApp";
 
 
 function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadingProducts = false, dbError = null }: { sharedProducts: Product[]; sharedBanners: StorefrontBanner[]; sharedBranding: BrandingSettings; sharedLoadingProducts?: boolean; dbError?: { message: string; suggestedIp?: string } | null }) {
@@ -4644,6 +4646,10 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
     );
   }
 
+  if (activeTab === "shopee_analytics") {
+    return <ShopeeAnalyticsApp onExitToAdmin={() => setActiveTab("form")} />;
+  }
+
   return (
     <div className="flex h-[100dvh] w-full bg-[#F3F4F6] font-sans text-slate-800 overflow-hidden relative">
       {/* Dark overlay for mobile sidebar */}
@@ -4740,6 +4746,16 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
               <TrendingUp className="w-4 h-4" />
               <span className="text-xs font-extrabold uppercase tracking-wide text-left">
                 Laporan Penjualan Mingguan
+              </span>
+            </button>
+
+            <button
+              onClick={() => { setActiveTab("shopee_analytics"); setIsMobileSidebarOpen(false); }}
+              className={`w-full flex items-center gap-3 px-4 py-3 md:py-2.5 min-h-[44px] border-2 transition-all ${activeTab === "shopee_analytics" ? "bg-indigo-600 text-white border-slate-900 shadow-[3px_3px_0px_0px_#0f172a] -translate-x-[1px] -translate-y-[1px]" : "text-slate-600 hover:bg-slate-50 border-transparent hover:border-slate-200"}`}
+            >
+              <BarChart3 className="w-4 h-4" />
+              <span className="text-xs font-extrabold uppercase tracking-wide text-left">
+                Shopee Analytics
               </span>
             </button>
           </div>
@@ -5414,70 +5430,6 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                         </button>
                       )}
                     </div>
-                  </div>
-                  
-                  {/* Summary Metric Counters (Flat, clean hierarchy) */}
-                  <div className="flex flex-wrap items-center gap-3 sm:gap-4 justify-between lg:justify-end border-t lg:border-t-0 pt-2 lg:pt-0 border-slate-200">
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-[11px] font-semibold text-slate-600">
-                        Pesanan
-                      </span>
-                      <span className="text-sm font-black text-slate-900 border border-slate-300 px-2 py-0.5 bg-white font-mono tabular-nums rounded-sm">
-                        {
-                          draftSalesDS.filter(
-                            (d) =>
-                              d.kodeSupplier.trim() ||
-                              d.tanggalOrder.trim() ||
-                              d.namaProduk.trim() ||
-                              d.noPesanan.trim()
-                          ).length
-                        }
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-[11px] font-semibold text-slate-600">
-                        Laba DS
-                      </span>
-                      <span className="text-sm font-black text-emerald-800 border border-emerald-300 px-2 py-0.5 bg-emerald-50 font-mono tabular-nums rounded-sm">
-                        Rp{" "}
-                        {draftSalesDS
-                          .reduce((acc, draft) => acc + (Number(draft.laba) || 0), 0)
-                          .toLocaleString("id-ID")}
-                      </span>
-                    </div>
-                    {(() => {
-                      const totalDsHpp = draftSalesDS.reduce(
-                        (acc, draft) => acc + Math.round((Number(draft.hpp) || 0) * (Number(draft.qty) || 1)),
-                        0,
-                      );
-                      const totalDsLaba = draftSalesDS.reduce(
-                        (acc, draft) => acc + (Number(draft.laba) || 0),
-                        0,
-                      );
-                      const overallDsPct = totalDsHpp > 0 ? (totalDsLaba / totalDsHpp) * 100 : null;
-                      return (
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-[11px] font-semibold text-slate-600">
-                            Laba/HPP
-                          </span>
-                          <span
-                            className={`text-sm font-black border px-2 py-0.5 font-mono tabular-nums rounded-sm ${
-                              overallDsPct === null
-                                ? "text-slate-400 border-slate-300 bg-white"
-                                : overallDsPct < 0
-                                ? "text-rose-800 border-rose-300 bg-rose-50"
-                                : overallDsPct < 25
-                                ? "text-amber-800 border-amber-300 bg-amber-50"
-                                : "text-emerald-800 border-emerald-300 bg-emerald-50"
-                            }`}
-                          >
-                            {overallDsPct !== null
-                              ? `${overallDsPct > 0 ? "+" : ""}${overallDsPct.toFixed(1)}%`
-                              : "-"}
-                          </span>
-                        </div>
-                      );
-                    })()}
                   </div>
                 </div>
 
