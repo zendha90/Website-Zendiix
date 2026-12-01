@@ -79,8 +79,14 @@ export interface PeriodEvaluationSummary {
   totalUnitsSold: number;
 }
 
-function productLookupKey(p: ProductMonthlySale): string {
-  return (p.sku || p.productName).trim().toUpperCase();
+export function productLookupKey(p: ProductMonthlySale): string {
+  const rawSku = (p.sku || '').trim().toUpperCase();
+  const isSyntheticSku =
+    !rawSku || rawSku.startsWith('LEGACY-') || rawSku.startsWith('SKU-');
+  if (!isSyntheticSku) {
+    return rawSku;
+  }
+  return (p.productName || rawSku).trim().toUpperCase().replace(/\s+/g, ' ');
 }
 
 export function evaluatePeriodWithSettings(
@@ -541,4 +547,210 @@ export function computePriceBands(products: EvaluatedProduct[]): PriceBandSummar
       avgMarginPct,
     };
   });
+}
+
+export type ProductTrendMetric =
+  | 'netProfit'
+  | 'unitsSold'
+  | 'gmv'
+  | 'conversionPct'
+  | 'marginPct'
+  | 'adSpend';
+
+export type TrendDirection = 'up' | 'down' | 'flat' | 'new';
+
+export interface ProductHistoryPoint {
+  periodId: string;
+  label: string;
+  shortLabel: string;
+  present: boolean;
+  unitsSold: number;
+  gmv: number;
+  netProfit: number;
+  marginPct: number;
+  conversionPct: number;
+  adSpend: number;
+  roas: number;
+  views: number;
+}
+
+export interface ProductTrendSummary {
+  key: string;
+  sku: string;
+  parentSku: string;
+  productName: string;
+  category: string;
+  points: ProductHistoryPoint[];
+  monthsActive: number;
+  latestPeriodId: string;
+  latest: ProductHistoryPoint;
+  prev: ProductHistoryPoint | null;
+  momProfitDelta: number;
+  momProfitPct: number | null;
+  momUnitsDelta: number;
+  momUnitsPct: number | null;
+  momGmvDelta: number;
+  momGmvPct: number | null;
+  overallProfitDelta: number;
+  direction: TrendDirection;
+}
+
+const SHORT_MONTH_NAMES = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'Mei',
+  'Jun',
+  'Jul',
+  'Agu',
+  'Sep',
+  'Okt',
+  'Nov',
+  'Des',
+];
+
+function formatShortPeriodLabel(p: MonthlyFinancialKPIs, allSameYear: boolean): string {
+  const m = SHORT_MONTH_NAMES[(p.month || 1) - 1] || p.label.slice(0, 3);
+  return allSameYear ? m : `${m} '${String(p.year).slice(-2)}`;
+}
+
+function calcPctChange(curr: number, prev: number | null | undefined): number | null {
+  if (prev === null || prev === undefined || prev === 0) return null;
+  return Number((((curr - prev) / Math.abs(prev)) * 100).toFixed(1));
+}
+
+export function buildProductTrends(
+  periods: MonthlyFinancialKPIs[],
+  settings: AnalysisSettings
+): {
+  list: ProductTrendSummary[];
+  byKey: Map<string, ProductTrendSummary>;
+} {
+  const sorted = [...periods].sort((a, b) => a.periodId.localeCompare(b.periodId));
+  if (sorted.length === 0) {
+    return { list: [], byKey: new Map() };
+  }
+
+  const firstYear = sorted[0].year;
+  const allSameYear = sorted.every((p) => p.year === firstYear);
+
+  // Evaluate each period once so trends match current AnalysisSettings
+  const evalMaps: Map<string, EvaluatedProduct>[] = sorted.map((period) => {
+    const evalSummary = evaluatePeriodWithSettings(period, null, settings);
+    const map = new Map<string, EvaluatedProduct>();
+    for (const prod of evalSummary.products) {
+      map.set(productLookupKey(prod), prod);
+    }
+    return map;
+  });
+
+  // Collect metadata from the most recent appearance of each product
+  const metaByKey = new Map<string, EvaluatedProduct>();
+  for (const map of evalMaps) {
+    for (const [key, prod] of map.entries()) {
+      metaByKey.set(key, prod);
+    }
+  }
+
+  const list: ProductTrendSummary[] = [];
+  const byKey = new Map<string, ProductTrendSummary>();
+
+  for (const [key, meta] of metaByKey.entries()) {
+    const points: ProductHistoryPoint[] = sorted.map((period, idx) => {
+      const hit = evalMaps[idx].get(key);
+      const shortLabel = formatShortPeriodLabel(period, allSameYear);
+      if (!hit) {
+        return {
+          periodId: period.periodId,
+          label: period.label,
+          shortLabel,
+          present: false,
+          unitsSold: 0,
+          gmv: 0,
+          netProfit: 0,
+          marginPct: 0,
+          conversionPct: 0,
+          adSpend: 0,
+          roas: 0,
+          views: 0,
+        };
+      }
+      return {
+        periodId: period.periodId,
+        label: period.label,
+        shortLabel,
+        present: true,
+        unitsSold: hit.unitsSold,
+        gmv: hit.gmv,
+        netProfit: hit.effectiveNetProfit,
+        marginPct: hit.effectiveMarginPct,
+        conversionPct: hit.effectiveConversionPct,
+        adSpend: hit.effectiveAdSpend,
+        roas: hit.effectiveRoas,
+        views: hit.views ?? 0,
+      };
+    });
+
+    const activePoints = points.filter((pt) => pt.present);
+    const monthsActive = activePoints.length;
+    const latest = points[points.length - 1];
+    const prev = points.length >= 2 ? points[points.length - 2] : null;
+    const firstActive = activePoints[0] || latest;
+
+    const momProfitDelta = prev ? latest.netProfit - prev.netProfit : 0;
+    const momProfitPct = prev && prev.present ? calcPctChange(latest.netProfit, prev.netProfit) : null;
+    const momUnitsDelta = prev ? latest.unitsSold - prev.unitsSold : 0;
+    const momUnitsPct = prev && prev.present ? calcPctChange(latest.unitsSold, prev.unitsSold) : null;
+    const momGmvDelta = prev ? latest.gmv - prev.gmv : 0;
+    const momGmvPct = prev && prev.present ? calcPctChange(latest.gmv, prev.gmv) : null;
+    const overallProfitDelta = latest.netProfit - firstActive.netProfit;
+
+    let direction: TrendDirection = 'flat';
+    if (monthsActive <= 1 || (prev && !prev.present && latest.present)) {
+      direction = 'new';
+    } else if (prev) {
+      const refBase = Math.max(1, Math.abs(prev.netProfit));
+      const pctMove = ((latest.netProfit - prev.netProfit) / refBase) * 100;
+      if (momProfitDelta > 0 && (pctMove >= 3 || momUnitsDelta > 0)) {
+        direction = 'up';
+      } else if (momProfitDelta < 0 && (pctMove <= -3 || momUnitsDelta < 0)) {
+        direction = 'down';
+      } else if (momUnitsDelta > 0) {
+        direction = 'up';
+      } else if (momUnitsDelta < 0) {
+        direction = 'down';
+      } else {
+        direction = 'flat';
+      }
+    }
+
+    const summary: ProductTrendSummary = {
+      key,
+      sku: meta.sku,
+      parentSku: meta.parentSku,
+      productName: meta.productName,
+      category: meta.category,
+      points,
+      monthsActive,
+      latestPeriodId: latest.periodId,
+      latest,
+      prev,
+      momProfitDelta,
+      momProfitPct,
+      momUnitsDelta,
+      momUnitsPct,
+      momGmvDelta,
+      momGmvPct,
+      overallProfitDelta,
+      direction,
+    };
+
+    list.push(summary);
+    byKey.set(key, summary);
+  }
+
+  // Sort default by latest profit desc
+  list.sort((a, b) => b.latest.netProfit - a.latest.netProfit);
+  return { list, byKey };
 }

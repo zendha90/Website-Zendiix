@@ -17,10 +17,12 @@ import {
   ProductMonthlySale,
 } from '../../types/shopeeAnalytics';
 import {
+  buildProductTrends,
   computeProfitBridge,
   EvaluatedProduct,
   evaluatePeriodWithSettings,
   PeriodEvaluationSummary,
+  productLookupKey,
 } from '../../utils/shopeeIntelligence';
 import {
   formatCompactRupiah,
@@ -28,8 +30,10 @@ import {
   formatPercent,
   formatRupiah,
 } from '../../utils/shopeeParsers';
+import { ProductMiniSparkline, ProductTrendChart } from './ProductTrendVisuals';
 
 interface DashboardOverviewTabProps {
+  allPeriods: MonthlyFinancialKPIs[];
   activePeriod: MonthlyFinancialKPIs | null;
   previousPeriod: MonthlyFinancialKPIs | null;
   evaluation: PeriodEvaluationSummary;
@@ -58,6 +62,7 @@ type ProductSortKey =
   | 'conv_desc'
   | 'conv_asc'
   | 'ad_spend_desc'
+  | 'profit_gain_desc'
   | 'profit_drop_desc';
 
 function computeDelta(current: number, prev: number | undefined): {
@@ -74,6 +79,7 @@ function computeDelta(current: number, prev: number | undefined): {
 }
 
 export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
+  allPeriods,
   activePeriod,
   previousPeriod,
   evaluation,
@@ -113,6 +119,19 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
   const profitBridge = useMemo(
     () => computeProfitBridge(activePeriod, previousPeriod, evaluation, settings),
     [activePeriod, previousPeriod, evaluation, settings]
+  );
+
+  const trendPeriodsSlice = useMemo(() => {
+    if (!activePeriod || allPeriods.length === 0) return [];
+    if (activePeriod.periodId.startsWith('YTD-')) {
+      return allPeriods.filter((p) => p.year === activePeriod.year);
+    }
+    return allPeriods.filter((p) => p.periodId <= activePeriod.periodId);
+  }, [allPeriods, activePeriod]);
+
+  const productTrends = useMemo(
+    () => buildProductTrends(trendPeriodsSlice, settings),
+    [trendPeriodsSlice, settings]
   );
 
   const unmatchedCount = useMemo(() => {
@@ -282,6 +301,8 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
           return a.effectiveConversionPct - b.effectiveConversionPct;
         case 'ad_spend_desc':
           return b.effectiveAdSpend - a.effectiveAdSpend;
+        case 'profit_gain_desc':
+          return (b.profitDelta ?? -Infinity) - (a.profitDelta ?? -Infinity);
         case 'profit_drop_desc':
           return (a.profitDelta ?? 0) - (b.profitDelta ?? 0);
         case 'profit_desc':
@@ -1618,6 +1639,7 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
               <option value="conv_desc">Urutkan: Konversi Tertinggi</option>
               <option value="conv_asc">Urutkan: Konversi Terendah</option>
               <option value="ad_spend_desc">Urutkan: Spend Iklan Tertinggi</option>
+              <option value="profit_gain_desc">Urutkan: Tren Profit Naik Terbesar</option>
               <option value="profit_drop_desc">Urutkan: Profit Drop Terbesar</option>
             </select>
           </div>
@@ -1634,6 +1656,7 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
                 <th className="py-2.5 px-3 text-right">HPP &amp; Fee</th>
                 <th className="py-2.5 px-3 text-right">Iklan &amp; ROAS</th>
                 <th className="py-2.5 px-3 text-right">Funnel &amp; Konversi</th>
+                <th className="py-2.5 px-3 text-right">Tren ({trendPeriodsSlice.length} Bln)</th>
                 <th className="py-2.5 pl-3 text-right">Net Profit &amp; Margin</th>
               </tr>
             </thead>
@@ -1711,6 +1734,12 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
                       Klik {formatNumber(prod.clicks || 0)} · Keranjang {formatNumber(prod.cartAdds || 0)}
                     </span>
                   </td>
+                  <td className="py-3 px-3 text-right whitespace-nowrap">
+                    <ProductMiniSparkline
+                      trend={productTrends.byKey.get(productLookupKey(prod))}
+                      metric="netProfit"
+                    />
+                  </td>
                   <td className="py-3 pl-3 text-right font-mono tabular-nums whitespace-nowrap">
                     <span
                       className={`font-bold ${
@@ -1739,7 +1768,7 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
               ))}
               {filteredProducts.length === 0 && (
                 <tr>
-                  <td colSpan={7} className="py-8 text-center text-slate-500">
+                  <td colSpan={8} className="py-8 text-center text-slate-500">
                     Tidak ada produk yang cocok dengan filter aktif.
                   </td>
                 </tr>
@@ -1888,47 +1917,69 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
                 </div>
               </div>
 
-              {/* Bulan Lalu vs Bulan Ini */}
-              <div className="rounded-xl border border-slate-200 p-4 space-y-2.5">
-                <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                  Bulan Lalu vs Bulan Ini
-                </h4>
-                {selectedProduct.prevUnitsSold !== null ? (
-                  <div className="grid grid-cols-2 gap-3 text-xs">
+              {/* Bulan Lalu vs Bulan Ini + Tren Historis Produk */}
+              <div className="rounded-xl border border-slate-200 p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                    Tren Produk ({trendPeriodsSlice.length} Bulan)
+                  </h4>
+                  <span className="text-[11px] font-mono text-slate-500">
+                    {selectedProduct.prevUnitsSold !== null ? 'MoM Aktif' : 'Periode Tunggal'}
+                  </span>
+                </div>
+
+                {selectedProduct.prevUnitsSold !== null && (
+                  <div className="grid grid-cols-2 gap-3 text-xs pb-3 border-b border-slate-100">
                     <div>
-                      <p className="text-slate-500">Terjual</p>
+                      <p className="text-slate-500">Terjual (MoM)</p>
                       <p className="font-mono font-semibold text-slate-900 mt-0.5">
                         {formatNumber(selectedProduct.prevUnitsSold)} →{' '}
                         {formatNumber(selectedProduct.unitsSold)} pcs
                       </p>
                     </div>
                     <div>
-                      <p className="text-slate-500">Omzet (GMV)</p>
+                      <p className="text-slate-500">Omzet (MoM)</p>
                       <p className="font-mono font-semibold text-slate-900 mt-0.5">
                         {formatCompactRupiah(selectedProduct.prevGmv || 0)} →{' '}
                         {formatCompactRupiah(selectedProduct.gmv)}
                       </p>
                     </div>
                     <div>
-                      <p className="text-slate-500">Net Profit</p>
+                      <p className="text-slate-500">Net Profit (MoM)</p>
                       <p className="font-mono font-semibold text-slate-900 mt-0.5">
                         {formatCompactRupiah(selectedProduct.prevNetProfit || 0)} →{' '}
                         {formatCompactRupiah(selectedProduct.effectiveNetProfit)}
                       </p>
                     </div>
                     <div>
-                      <p className="text-slate-500">Margin</p>
+                      <p className="text-slate-500">Margin (MoM)</p>
                       <p className="font-mono font-semibold text-slate-900 mt-0.5">
                         {formatPercent(selectedProduct.prevMarginPct || 0, 1)} →{' '}
                         {formatPercent(selectedProduct.effectiveMarginPct, 1)}
                       </p>
                     </div>
                   </div>
-                ) : (
-                  <p className="text-xs text-slate-500">
-                    SKU ini belum memiliki histori penjualan pada periode sebelumnya (atau merupakan produk baru).
-                  </p>
                 )}
+
+                {(() => {
+                  const drawerTrend = productTrends.byKey.get(
+                    productLookupKey(selectedProduct)
+                  );
+                  if (!drawerTrend) {
+                    return (
+                      <p className="text-xs text-slate-500">
+                        Belum ada data tren historis untuk SKU ini.
+                      </p>
+                    );
+                  }
+                  return (
+                    <ProductTrendChart
+                      trend={drawerTrend}
+                      compact
+                      showMonthlyTable={drawerTrend.points.length > 1}
+                    />
+                  );
+                })()}
               </div>
 
               {/* Funnel & Traffic Metrics */}

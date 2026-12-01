@@ -595,6 +595,75 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
     return stockMap;
   }, [products, productStats]);
 
+  interface DraftSale {
+    id: string;
+    tanggalOrder: string;
+    channel: string;
+    noPesanan: string;
+    noResi: string;
+    namaEkspedisi: string;
+    jenisBarang: string;
+    qty: number | "";
+    totalPenjualan: number;
+    productId?: string;
+  }
+  const [draftSales, setDraftSales] = useState<DraftSale[]>(() => {
+    return Array.from({ length: 100 }, (_, i) => ({
+      id: Date.now() + "-" + i,
+      tanggalOrder: "",
+      channel: "",
+      noPesanan: "",
+      noResi: "",
+      namaEkspedisi: "",
+      jenisBarang: "",
+      qty: "",
+      totalPenjualan: 0,
+    }));
+  });
+
+  const findMatchedProduct = React.useCallback((jenisBarang: string, productId?: string) => {
+    if (productId) return products.find((p) => p.id === productId);
+    if (!jenisBarang) return undefined;
+    const search = jenisBarang.trim().toLowerCase();
+
+    // 1. Exact match Nama
+    let match = products.find(
+      (p) => p.namaBarang?.trim().toLowerCase() === search,
+    );
+    if (match) return match;
+
+    // 2. Exact match Kode
+    match = products.find((p) => p.kodeBarang?.trim().toLowerCase() === search);
+    if (match) return match;
+
+    // 3. Partial match
+    match = products.find((p) => {
+      const nama = p.namaBarang?.trim().toLowerCase();
+      if (!nama || nama.length < 3) return false;
+      return search.includes(nama) || nama.includes(search);
+    });
+    return match;
+  }, [products]);
+
+  const draftStockUsageMap = React.useMemo(() => {
+    const usageMap: Record<string, number> = {};
+    draftSales.forEach((draft) => {
+      if (!draft.jenisBarang?.trim() && !draft.productId) return;
+      const matched = findMatchedProduct(draft.jenisBarang, draft.productId);
+      if (!matched) return;
+      const qty = Number(draft.qty) || 1;
+      if (qty <= 0) return;
+      if (matched.id) {
+        usageMap[matched.id] = (usageMap[matched.id] || 0) + qty;
+      }
+      if (matched.kodeBarang) {
+        const kodeKey = matched.kodeBarang.trim().toLowerCase();
+        usageMap[kodeKey] = (usageMap[kodeKey] || 0) + qty;
+      }
+    });
+    return usageMap;
+  }, [draftSales, findMatchedProduct]);
+
   const [searchInventory, setSearchInventory] = useState("");
   const [localSearchInventory, setLocalSearchInventory] = useState("");
 
@@ -1445,11 +1514,18 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
     let baseProducts = products.map((p) => {
       const tt = p.id ? (salesMap.get(p.id) || 0) : 0;
       const tm = p.id ? (incoming.get(p.id) || 0) : 0;
+      const stokDb = p.stokAwal + tm - tt;
+      const stokDraft =
+        (p.id ? draftStockUsageMap[p.id] : undefined) ??
+        (p.kodeBarang ? draftStockUsageMap[p.kodeBarang.trim().toLowerCase()] : undefined) ??
+        0;
       return {
         ...p,
         terjual: tt,
         stokBarang: tm,
-        stokSaatIni: p.stokAwal + tm - tt,
+        stokDb,
+        stokDraft,
+        stokSaatIni: stokDb - stokDraft,
       };
     });
 
@@ -1533,6 +1609,7 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
   }, [
     products,
     productStats,
+    draftStockUsageMap,
     searchInventory,
     sortConfig,
     filterKondisi,
@@ -1730,32 +1807,6 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
     };
   }, [sortedAndFilteredProducts, inventoryStartIndex]);
 
-  interface DraftSale {
-    id: string;
-    tanggalOrder: string;
-    channel: string;
-    noPesanan: string;
-    noResi: string;
-    namaEkspedisi: string;
-    jenisBarang: string;
-    qty: number | "";
-    totalPenjualan: number;
-    productId?: string;
-  }
-  const [draftSales, setDraftSales] = useState<DraftSale[]>(() => {
-    return Array.from({ length: 100 }, (_, i) => ({
-      id: Date.now() + "-" + i,
-      tanggalOrder: "",
-      channel: "",
-      noPesanan: "",
-      noResi: "",
-      namaEkspedisi: "",
-      jenisBarang: "",
-      qty: "",
-      totalPenjualan: 0,
-    }));
-  });
-
   const [history, setHistory] = useState<DraftSale[][]>([]);
 
   const pushToHistory = (currentData: DraftSale[]) => {
@@ -1898,30 +1949,6 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
   const handleRemoveDraftRow = (id: string) => {
     pushToHistory(draftSales);
     setDraftSales((prev) => prev.filter((d) => d.id !== id));
-  };
-
-  const findMatchedProduct = (jenisBarang: string, productId?: string) => {
-    if (productId) return products.find((p) => p.id === productId);
-    if (!jenisBarang) return undefined;
-    const search = jenisBarang.trim().toLowerCase();
-
-    // 1. Exact match Nama
-    let match = products.find(
-      (p) => p.namaBarang?.trim().toLowerCase() === search,
-    );
-    if (match) return match;
-
-    // 2. Exact match Kode
-    match = products.find((p) => p.kodeBarang?.trim().toLowerCase() === search);
-    if (match) return match;
-
-    // 3. Partial match
-    match = products.find((p) => {
-      const nama = p.namaBarang?.trim().toLowerCase();
-      if (!nama || nama.length < 3) return false;
-      return search.includes(nama) || nama.includes(search);
-    });
-    return match;
   };
 
   // Toast Popup 3 Detik: Monitor Persentase Laba terhadap HPP saat paste data rekapan (muncul 3 detik, tanpa window/modal tambahan)
@@ -5160,9 +5187,13 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                           draftSales.map((draft, idx) => {
                           const product = findMatchedProduct(draft.jenisBarang, draft.productId);
                           const hpp = product ? product.hargaBeli : 0;
+                          let stokDb = 0;
+                          let draftUsed = 0;
                           let stokSaatIni = 0;
                           if (product) {
-                            stokSaatIni = productStockMap[product.id || ""] ?? (product.kodeBarang ? productStockMap[product.kodeBarang.trim().toLowerCase()] : undefined) ?? product.stokAwal;
+                            stokDb = productStockMap[product.id || ""] ?? (product.kodeBarang ? productStockMap[product.kodeBarang.trim().toLowerCase()] : undefined) ?? product.stokAwal;
+                            draftUsed = draftStockUsageMap[product.id || ""] ?? (product.kodeBarang ? draftStockUsageMap[product.kodeBarang.trim().toLowerCase()] : undefined) ?? 0;
+                            stokSaatIni = stokDb - draftUsed;
                           }
                           const totalHpp = hpp * (Number(draft.qty) || 1);
                           const laba = product ? draft.totalPenjualan - totalHpp : 0;
@@ -5201,7 +5232,10 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                               <td className={`${computedBg} border-r border-slate-200 px-1 py-1 text-[10px] text-right font-mono text-slate-600 w-[60px]`}>
                                 {product ? hpp.toLocaleString("id-ID") : "-"}
                               </td>
-                              <td className={`${computedBg} border-r border-slate-200 px-1 py-1 text-[10px] w-6 text-center font-mono font-bold ${product ? (stokSaatIni <= 0 ? "text-red-600 bg-red-50" : "text-indigo-600") : "text-slate-600"}`}>
+                              <td
+                                title={product ? (draftUsed > 0 ? `Stok DB: ${stokDb} | Antrian form: -${draftUsed} | Sisa live: ${stokSaatIni}` : `Stok DB: ${stokDb}`) : undefined}
+                                className={`${computedBg} border-r border-slate-200 px-1 py-1 text-[10px] w-6 text-center font-mono font-bold ${product ? (stokSaatIni <= 0 ? "text-red-600 bg-red-50" : draftUsed > 0 ? "text-amber-700 bg-amber-50/70" : "text-indigo-600") : "text-slate-600"}`}
+                              >
                                 {product ? stokSaatIni : "-"}
                               </td>
                               <td className={`${computedBg} border-r border-slate-200 px-1 py-1 text-[10px] text-right font-mono text-slate-600 w-[65px]`}>
@@ -5234,9 +5268,13 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                     {draftSales.map((draft, idx) => {
                        const product = findMatchedProduct(draft.jenisBarang, draft.productId);
                        const hpp = product ? product.hargaBeli : 0;
+                       let stokDb = 0;
+                       let draftUsed = 0;
                        let stokSaatIni = 0;
                        if (product) {
-                         stokSaatIni = productStockMap[product.id || ""] ?? (product.kodeBarang ? productStockMap[product.kodeBarang.trim().toLowerCase()] : undefined) ?? product.stokAwal;
+                         stokDb = productStockMap[product.id || ""] ?? (product.kodeBarang ? productStockMap[product.kodeBarang.trim().toLowerCase()] : undefined) ?? product.stokAwal;
+                         draftUsed = draftStockUsageMap[product.id || ""] ?? (product.kodeBarang ? draftStockUsageMap[product.kodeBarang.trim().toLowerCase()] : undefined) ?? 0;
+                         stokSaatIni = stokDb - draftUsed;
                        }
                        const totalHpp = hpp * (Number(draft.qty) || 1);
                        const laba = product ? draft.totalPenjualan - totalHpp : 0;
@@ -5310,8 +5348,15 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                                 </div>
                                 {product && (
                                   <div className="flex gap-2 w-full">
-                                    <div className="flex-1 px-3 py-2 bg-slate-50 border border-slate-200 rounded text-slate-600 font-mono text-[10px] font-bold flex justify-between">
-                                      <span>STOK:</span> <span className="text-slate-900 font-black">{stokSaatIni}</span>
+                                    <div
+                                      title={draftUsed > 0 ? `Stok DB: ${stokDb} | Antrian form: -${draftUsed} | Sisa live: ${stokSaatIni}` : undefined}
+                                      className={`flex-1 px-3 py-2 border rounded font-mono text-[10px] font-bold flex justify-between items-center ${stokSaatIni <= 0 ? "bg-rose-50 border-rose-200 text-rose-700" : draftUsed > 0 ? "bg-amber-50 border-amber-200 text-amber-800" : "bg-slate-50 border-slate-200 text-slate-600"}`}
+                                    >
+                                      <span>STOK{draftUsed > 0 ? " LIVE" : ""}:</span>
+                                      <span className="font-black">
+                                        {stokSaatIni}
+                                        {draftUsed > 0 && <span className="ml-1 text-[9px] font-normal opacity-80">(-{draftUsed})</span>}
+                                      </span>
                                     </div>
                                     <div className={`flex-1 px-3 py-2 border font-mono text-[10px] font-black rounded flex justify-between ${laba >= 0 ? "bg-emerald-50 border-emerald-200 text-emerald-700" : "bg-rose-50 border-rose-200 text-rose-700"}`}>
                                       <span>LABA:</span> <span>Rp {laba.toLocaleString("id-ID")}</span>
@@ -7001,9 +7046,15 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                                   {p.namaBarang}
                                 </td>
                                 <td
-                                  className={`px-6 py-4 text-sm text-center font-bold border-r border-slate-200 ${isLowStock ? "bg-rose-50 text-red-600" : "bg-indigo-50/30 text-indigo-600"}`}
+                                  className={`px-6 py-4 text-sm text-center font-bold border-r border-slate-200 ${isLowStock ? "bg-rose-50 text-red-600" : p.stokDraft > 0 ? "bg-amber-50/60 text-amber-700" : "bg-indigo-50/30 text-indigo-600"}`}
+                                  title={p.stokDraft > 0 ? `Stok DB: ${p.stokDb} | Antrian form: -${p.stokDraft} | Sisa live: ${p.stokSaatIni}` : undefined}
                                 >
-                                  {p.stokSaatIni}
+                                  <div>{p.stokSaatIni}</div>
+                                  {p.stokDraft > 0 && (
+                                    <div className="text-[10px] font-mono font-semibold text-amber-700/90 leading-tight mt-0.5">
+                                      (-{p.stokDraft} draft)
+                                    </div>
+                                  )}
                                 </td>
                                 <td className="px-6 py-4 text-xs font-black text-slate-900 border-r border-slate-200">
                                   {p.kodeBarang}
@@ -7086,10 +7137,10 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                               </label>
                               <span
                                 className={`px-2 py-0.5 border border-slate-900 text-[11px] font-black font-mono shrink-0 ${
-                                  isLowStock ? "bg-rose-100 text-rose-800" : "bg-indigo-100 text-indigo-900"
+                                  isLowStock ? "bg-rose-100 text-rose-800" : p.stokDraft > 0 ? "bg-amber-100 text-amber-900" : "bg-indigo-100 text-indigo-900"
                                 }`}
                               >
-                                Stok: {p.stokSaatIni}
+                                Stok: {p.stokSaatIni}{p.stokDraft > 0 ? ` (-${p.stokDraft})` : ""}
                               </span>
                             </div>
 
@@ -9470,6 +9521,7 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
         onClose={() => setIsSupplierExportModalOpen(false)}
         products={products}
         productStats={productStats}
+        draftStockUsageMap={draftStockUsageMap}
       />
 
       <DsHppModal

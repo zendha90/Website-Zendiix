@@ -843,6 +843,7 @@ export const ShopeeAnalyticsApp: React.FC<ShopeeAnalyticsAppProps> = ({
             <>
               {activeTab === 'dashboard' && (
                 <DashboardOverviewTab
+                  allPeriods={sortedPeriods}
                   activePeriod={activePeriod}
                   previousPeriod={previousPeriod}
                   evaluation={evaluation}
@@ -856,7 +857,9 @@ export const ShopeeAnalyticsApp: React.FC<ShopeeAnalyticsAppProps> = ({
 
               {activeTab === 'products_ads' && (
                 <ProductsAdsTab
+                  allPeriods={sortedPeriods}
                   activePeriod={activePeriod}
+                  settings={analysisSettings}
                   onQuickUpdateSkuHpp={handleQuickUpdateSkuHpp}
                 />
               )}
@@ -873,6 +876,7 @@ export const ShopeeAnalyticsApp: React.FC<ShopeeAnalyticsAppProps> = ({
                 <TrendsTab
                   periods={sortedPeriods}
                   selectedPeriodId={selectedPeriodId}
+                  settings={analysisSettings}
                   onSelectPeriod={(pid) => {
                     setSelectedPeriodId(pid);
                     setActiveTab('dashboard');

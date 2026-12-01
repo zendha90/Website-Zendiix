@@ -1,6 +1,13 @@
-import React, { useMemo, useState } from 'react';
-import { BarChart2, CalendarRange, TrendingUp } from 'lucide-react';
-import { MonthlyFinancialKPIs } from '../../types/shopeeAnalytics';
+import React, { useEffect, useMemo, useState } from 'react';
+import { BarChart2, CalendarRange, Package, Search, TrendingUp } from 'lucide-react';
+import { AnalysisSettings, MonthlyFinancialKPIs } from '../../types/shopeeAnalytics';
+import {
+  buildProductTrends,
+  DEFAULT_ANALYSIS_SETTINGS,
+  ProductTrendMetric,
+  ProductTrendSummary,
+  TrendDirection,
+} from '../../utils/shopeeIntelligence';
 import {
   aggregateYtdPeriod,
   formatCompactRupiah,
@@ -9,22 +16,39 @@ import {
   formatRupiah,
   INDONESIAN_MONTHS,
 } from '../../utils/shopeeParsers';
+import {
+  formatMetricValue,
+  getMetricValue,
+  ProductMiniSparkline,
+  ProductTrendChart,
+} from './ProductTrendVisuals';
 
 interface TrendsTabProps {
   periods: MonthlyFinancialKPIs[];
   selectedPeriodId: string;
+  settings?: AnalysisSettings;
   onSelectPeriod: (periodId: string) => void;
 }
 
 type ChartMode = 'komposit' | 'multi_bar';
+type ProductTrendSort = 'latest_desc' | 'delta_desc' | 'delta_asc' | 'units_desc';
 
 export const TrendsTab: React.FC<TrendsTabProps> = ({
   periods,
   selectedPeriodId,
+  settings = DEFAULT_ANALYSIS_SETTINGS,
   onSelectPeriod,
 }) => {
   const [chartMode, setChartMode] = useState<ChartMode>('komposit');
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+
+  // Per-product trend controls
+  const [prodMetric, setProdMetric] = useState<ProductTrendMetric>('netProfit');
+  const [prodDirectionFilter, setProdDirectionFilter] = useState<'all' | TrendDirection>('all');
+  const [prodCategoryFilter, setProdCategoryFilter] = useState<string>('ALL');
+  const [prodSearch, setProdSearch] = useState<string>('');
+  const [prodSort, setProdSort] = useState<ProductTrendSort>('latest_desc');
+  const [selectedProductKey, setSelectedProductKey] = useState<string>('');
 
   const sortedPeriods = useMemo(
     () => [...periods].sort((a, b) => a.periodId.localeCompare(b.periodId)),
@@ -63,6 +87,90 @@ export const TrendsTab: React.FC<TrendsTabProps> = ({
     const shortM = (INDONESIAN_MONTHS[p.month - 1] || p.label).slice(0, 3);
     return allSameYear ? shortM : `${shortM} '${String(p.year).slice(-2)}`;
   };
+
+  const productTrends = useMemo(
+    () => buildProductTrends(sortedPeriods, settings),
+    [sortedPeriods, settings]
+  );
+
+  const productCategories = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of productTrends.list) {
+      if (item.category) set.add(item.category);
+    }
+    return Array.from(set).sort();
+  }, [productTrends.list]);
+
+  const directionCounts = useMemo(() => {
+    const counts = { all: productTrends.list.length, up: 0, down: 0, flat: 0, new: 0 };
+    for (const item of productTrends.list) {
+      counts[item.direction]++;
+    }
+    return counts;
+  }, [productTrends.list]);
+
+  const filteredProductTrends = useMemo(() => {
+    const q = prodSearch.trim().toLowerCase();
+    const list = productTrends.list.filter((item) => {
+      if (prodDirectionFilter !== 'all' && item.direction !== prodDirectionFilter) return false;
+      if (prodCategoryFilter !== 'ALL' && item.category !== prodCategoryFilter) return false;
+      if (
+        q &&
+        !item.productName.toLowerCase().includes(q) &&
+        !item.sku.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    list.sort((a, b) => {
+      const aLatest = getMetricValue(a.latest, prodMetric);
+      const bLatest = getMetricValue(b.latest, prodMetric);
+      const aPrev = a.prev ? getMetricValue(a.prev, prodMetric) : 0;
+      const bPrev = b.prev ? getMetricValue(b.prev, prodMetric) : 0;
+      const aDelta = a.prev ? aLatest - aPrev : 0;
+      const bDelta = b.prev ? bLatest - bPrev : 0;
+
+      switch (prodSort) {
+        case 'delta_desc':
+          return bDelta - aDelta;
+        case 'delta_asc':
+          return aDelta - bDelta;
+        case 'units_desc':
+          return b.latest.unitsSold - a.latest.unitsSold;
+        case 'latest_desc':
+        default:
+          return bLatest - aLatest;
+      }
+    });
+
+    return list;
+  }, [
+    productTrends.list,
+    prodDirectionFilter,
+    prodCategoryFilter,
+    prodSearch,
+    prodSort,
+    prodMetric,
+  ]);
+
+  useEffect(() => {
+    if (
+      filteredProductTrends.length > 0 &&
+      !filteredProductTrends.some((t) => t.key === selectedProductKey)
+    ) {
+      setSelectedProductKey(filteredProductTrends[0].key);
+    }
+  }, [filteredProductTrends, selectedProductKey]);
+
+  const activeProductTrend: ProductTrendSummary | null = useMemo(() => {
+    return (
+      filteredProductTrends.find((t) => t.key === selectedProductKey) ||
+      filteredProductTrends[0] ||
+      null
+    );
+  }, [filteredProductTrends, selectedProductKey]);
 
   if (sortedPeriods.length === 0) {
     return (
@@ -522,6 +630,243 @@ export const TrendsTab: React.FC<TrendsTabProps> = ({
                   </td>
                 </tr>
               ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Per-Product Trend Explorer */}
+      <div className="bg-white border border-slate-200/80 rounded-xl p-5 space-y-5">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-lg bg-teal-50 text-teal-600 flex items-center justify-center shrink-0">
+              <Package className="w-4 h-4" />
+            </div>
+            <div>
+              <h3 className="text-sm font-bold text-slate-900">
+                Tren Performa per Produk ({filteredProductTrends.length} SKU)
+              </h3>
+              <p className="text-xs text-slate-500">
+                Pantau pergerakan penjualan, omzet, konversi, dan laba bersih tiap produk lintas bulan ({sortedPeriods.length} periode).
+              </p>
+            </div>
+          </div>
+
+          {/* Trend Direction Filter Tabs */}
+          <div className="flex flex-wrap items-center gap-1 bg-slate-100 p-1 rounded-lg self-start lg:self-auto">
+            {(
+              [
+                { id: 'all', label: 'Semua', count: directionCounts.all },
+                { id: 'up', label: 'Tren Naik', count: directionCounts.up },
+                { id: 'down', label: 'Tren Turun', count: directionCounts.down },
+                { id: 'flat', label: 'Stabil', count: directionCounts.flat },
+                { id: 'new', label: 'Baru / 1 Bln', count: directionCounts.new },
+              ] as { id: 'all' | TrendDirection; label: string; count: number }[]
+            ).map((tab) => {
+              const active = prodDirectionFilter === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setProdDirectionFilter(tab.id)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
+                    active
+                      ? 'bg-white text-teal-700 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <span>{tab.label}</span>
+                  <span className="font-mono tabular-nums text-[11px] opacity-70">
+                    {tab.count}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Selected Product Spotlight Chart */}
+        {activeProductTrend && (
+          <div className="rounded-xl border border-slate-200 p-4 bg-slate-50/40 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="min-w-0">
+                <span className="text-[11px] font-mono font-semibold text-teal-700">
+                  {activeProductTrend.sku} · {activeProductTrend.category} · Aktif{' '}
+                  {activeProductTrend.monthsActive}/{sortedPeriods.length} bulan
+                </span>
+                <h4 className="text-sm font-bold text-slate-900 truncate mt-0.5">
+                  {activeProductTrend.productName}
+                </h4>
+              </div>
+              <span
+                className={`inline-flex items-center px-2.5 py-1 rounded-md text-[11px] font-semibold shrink-0 self-start sm:self-auto ${
+                  activeProductTrend.direction === 'up'
+                    ? 'bg-teal-50 text-teal-700'
+                    : activeProductTrend.direction === 'down'
+                    ? 'bg-rose-50 text-rose-700'
+                    : activeProductTrend.direction === 'new'
+                    ? 'bg-blue-50 text-blue-700'
+                    : 'bg-slate-100 text-slate-600'
+                }`}
+              >
+                {activeProductTrend.direction === 'up'
+                  ? 'Tren Naik'
+                  : activeProductTrend.direction === 'down'
+                  ? 'Tren Turun'
+                  : activeProductTrend.direction === 'new'
+                  ? 'Produk Baru / 1 Bulan'
+                  : 'Stabil'}
+              </span>
+            </div>
+
+            <ProductTrendChart
+              trend={activeProductTrend}
+              metric={prodMetric}
+              onMetricChange={setProdMetric}
+              showMonthlyTable
+            />
+          </div>
+        )}
+
+        {/* Filter & Search Bar */}
+        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+          <div className="sm:col-span-4 relative">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={prodSearch}
+              onChange={(e) => setProdSearch(e.target.value)}
+              placeholder="Cari nama produk atau SKU..."
+              className="w-full pl-9 pr-3 py-2 rounded-lg border border-slate-200 bg-white text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-teal-500/20 focus:border-teal-600"
+            />
+          </div>
+
+          <div className="sm:col-span-3">
+            <select
+              value={prodCategoryFilter}
+              onChange={(e) => setProdCategoryFilter(e.target.value)}
+              className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-teal-500/20 focus:border-teal-600"
+            >
+              <option value="ALL">Semua Kategori ({productCategories.length})</option>
+              {productCategories.map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="sm:col-span-2">
+            <select
+              value={prodMetric}
+              onChange={(e) => setProdMetric(e.target.value as ProductTrendMetric)}
+              className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-teal-500/20 focus:border-teal-600"
+            >
+              <option value="netProfit">Metrik: Laba Bersih</option>
+              <option value="unitsSold">Metrik: Unit Terjual</option>
+              <option value="gmv">Metrik: Omzet (GMV)</option>
+              <option value="conversionPct">Metrik: Konversi (%)</option>
+              <option value="marginPct">Metrik: Margin (%)</option>
+              <option value="adSpend">Metrik: Biaya Iklan</option>
+            </select>
+          </div>
+
+          <div className="sm:col-span-3">
+            <select
+              value={prodSort}
+              onChange={(e) => setProdSort(e.target.value as ProductTrendSort)}
+              className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-teal-500/20 focus:border-teal-600"
+            >
+              <option value="latest_desc">Urutkan: Nilai Terbaru Tertinggi</option>
+              <option value="delta_desc">Urutkan: Kenaikan MoM Terbesar</option>
+              <option value="delta_asc">Urutkan: Penurunan MoM Terbesar</option>
+              <option value="units_desc">Urutkan: Unit Terjual Terbanyak</option>
+            </select>
+          </div>
+        </div>
+
+        {/* Per-Product Trend Matrix Table */}
+        <div className="overflow-x-auto border border-slate-200/80 rounded-lg">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                <th className="py-2.5 px-3">Produk &amp; SKU</th>
+                <th className="py-2.5 px-3 text-center">Aktif</th>
+                <th className="py-2.5 px-3 text-right">Bulan Lalu</th>
+                <th className="py-2.5 px-3 text-right">Bulan Terbaru</th>
+                <th className="py-2.5 px-3 text-right">Selisih MoM</th>
+                <th className="py-2.5 px-3 text-right">Grafik Tren</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 text-xs">
+              {filteredProductTrends.slice(0, 60).map((item) => {
+                const isSelected = activeProductTrend?.key === item.key;
+                const latestVal = getMetricValue(item.latest, prodMetric);
+                const prevVal = item.prev ? getMetricValue(item.prev, prodMetric) : null;
+                const delta = prevVal !== null ? latestVal - prevVal : null;
+
+                return (
+                  <tr
+                    key={item.key}
+                    onClick={() => setSelectedProductKey(item.key)}
+                    className={`cursor-pointer transition-colors ${
+                      isSelected ? 'bg-teal-50/70' : 'hover:bg-slate-50/80'
+                    }`}
+                  >
+                    <td className="py-2.5 px-3 max-w-[260px]">
+                      <div className="font-semibold text-slate-900 truncate">
+                        {item.productName}
+                      </div>
+                      <div className="text-[11px] font-mono text-slate-500 truncate">
+                        {item.sku} · {item.category}
+                      </div>
+                    </td>
+                    <td className="py-2.5 px-3 text-center font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                      {item.monthsActive}/{sortedPeriods.length} bln
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                      {item.prev && item.prev.present
+                        ? formatMetricValue(prevVal ?? 0, prodMetric, true)
+                        : '—'}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-slate-900 whitespace-nowrap">
+                      {item.latest.present
+                        ? formatMetricValue(latestVal, prodMetric, true)
+                        : '0'}
+                    </td>
+                    <td
+                      className={`py-2.5 px-3 text-right font-mono tabular-nums font-semibold whitespace-nowrap ${
+                        delta === null || !item.prev?.present
+                          ? 'text-blue-600'
+                          : delta > 0
+                          ? prodMetric === 'adSpend'
+                            ? 'text-amber-700'
+                            : 'text-teal-700'
+                          : delta < 0
+                          ? prodMetric === 'adSpend'
+                            ? 'text-teal-700'
+                            : 'text-rose-600'
+                          : 'text-slate-500'
+                      }`}
+                    >
+                      {delta === null || !item.prev?.present
+                        ? 'Baru'
+                        : `${delta >= 0 ? '+' : ''}${formatMetricValue(delta, prodMetric, true)}`}
+                    </td>
+                    <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                      <ProductMiniSparkline trend={item} metric={prodMetric} />
+                    </td>
+                  </tr>
+                );
+              })}
+
+              {filteredProductTrends.length === 0 && (
+                <tr>
+                  <td colSpan={6} className="py-8 text-center text-slate-500">
+                    Tidak ada produk yang cocok dengan filter tren saat ini.
+                  </td>
+                </tr>
+              )}
             </tbody>
           </table>
         </div>

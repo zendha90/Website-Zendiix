@@ -11,23 +11,37 @@ import {
   Check,
   X,
 } from 'lucide-react';
-import { MonthlyFinancialKPIs, ProductMonthlySale } from '../../types/shopeeAnalytics';
+import {
+  AnalysisSettings,
+  MonthlyFinancialKPIs,
+  ProductMonthlySale,
+} from '../../types/shopeeAnalytics';
+import {
+  buildProductTrends,
+  productLookupKey,
+  ProductTrendSummary,
+} from '../../utils/shopeeIntelligence';
 import {
   formatNumber,
   formatPercent,
   formatRupiah,
   triggerFileDownload,
 } from '../../utils/shopeeParsers';
+import { ProductMiniSparkline, ProductTrendChart } from './ProductTrendVisuals';
 
 interface ProductsAdsTabProps {
+  allPeriods: MonthlyFinancialKPIs[];
   activePeriod: MonthlyFinancialKPIs | null;
+  settings: AnalysisSettings;
   onQuickUpdateSkuHpp: (skuItem: ProductMonthlySale, newHppUnit: number) => Promise<void>;
 }
 
 type SortKey = 'gmv' | 'unitsSold' | 'netMarginEstimate' | 'marginPercent' | 'totalHpp';
 
 export const ProductsAdsTab: React.FC<ProductsAdsTabProps> = ({
+  allPeriods,
   activePeriod,
+  settings,
   onQuickUpdateSkuHpp,
 }) => {
   const [search, setSearch] = useState('');
@@ -41,6 +55,23 @@ export const ProductsAdsTab: React.FC<ProductsAdsTabProps> = ({
   const [editingRowId, setEditingRowId] = useState<string | null>(null);
   const [editingHppValue, setEditingHppValue] = useState<string>('');
   const [savingRowId, setSavingRowId] = useState<string | null>(null);
+  const [trendDrawerItem, setTrendDrawerItem] = useState<{
+    product: ProductMonthlySale;
+    trend: ProductTrendSummary | undefined;
+  } | null>(null);
+
+  const trendPeriodsSlice = useMemo(() => {
+    if (!activePeriod || allPeriods.length === 0) return [];
+    if (activePeriod.periodId.startsWith('YTD-')) {
+      return allPeriods.filter((p) => p.year === activePeriod.year);
+    }
+    return allPeriods.filter((p) => p.periodId <= activePeriod.periodId);
+  }, [allPeriods, activePeriod]);
+
+  const productTrends = useMemo(
+    () => buildProductTrends(trendPeriodsSlice, settings),
+    [trendPeriodsSlice, settings]
+  );
 
   const categories = useMemo(() => {
     if (!activePeriod) return [];
@@ -446,11 +477,15 @@ export const ProductsAdsTab: React.FC<ProductsAdsTabProps> = ({
                     )}
                   </button>
                 </th>
+                <th className="py-2.5 px-3 text-right whitespace-nowrap">
+                  Tren ({trendPeriodsSlice.length} Bln)
+                </th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-xs">
               {currentPageRows.map((prod) => {
                 const isEditing = editingRowId === prod.id;
+                const prodTrend = productTrends.byKey.get(productLookupKey(prod));
                 const statusLabel =
                   prod.matchedStatus === 'exact'
                     ? 'Exact SKU'
@@ -469,12 +504,18 @@ export const ProductsAdsTab: React.FC<ProductsAdsTabProps> = ({
                 return (
                   <tr key={prod.id} className="hover:bg-slate-50/70">
                     <td className="py-2.5 px-3 max-w-[280px]">
-                      <div className="font-semibold text-slate-900 truncate" title={prod.productName}>
-                        {prod.productName}
-                      </div>
-                      <div className="text-[11px] font-mono text-slate-500 truncate">
-                        {prod.sku} • {prod.category}
-                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setTrendDrawerItem({ product: prod, trend: prodTrend })}
+                        className="text-left group w-full"
+                      >
+                        <div className="font-semibold text-slate-900 group-hover:text-teal-700 truncate" title={prod.productName}>
+                          {prod.productName}
+                        </div>
+                        <div className="text-[11px] font-mono text-slate-500 truncate">
+                          {prod.sku} • {prod.category}
+                        </div>
+                      </button>
                     </td>
                     <td className="py-2.5 px-3 whitespace-nowrap">
                       <span className={`px-2 py-0.5 rounded-md text-[11px] font-semibold ${statusColor}`}>
@@ -548,13 +589,23 @@ export const ProductsAdsTab: React.FC<ProductsAdsTabProps> = ({
                     >
                       {formatPercent(prod.marginPercent, 1)}
                     </td>
+                    <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => setTrendDrawerItem({ product: prod, trend: prodTrend })}
+                        className="inline-flex items-center justify-end hover:opacity-80 transition-opacity"
+                        title="Lihat grafik tren produk"
+                      >
+                        <ProductMiniSparkline trend={prodTrend} metric="netProfit" />
+                      </button>
+                    </td>
                   </tr>
                 );
               })}
 
               {currentPageRows.length === 0 && (
                 <tr>
-                  <td colSpan={8} className="py-8 text-center text-slate-500">
+                  <td colSpan={9} className="py-8 text-center text-slate-500">
                     Tidak ada SKU yang cocok dengan filter pencarian.
                   </td>
                 </tr>
@@ -595,6 +646,50 @@ export const ProductsAdsTab: React.FC<ProductsAdsTabProps> = ({
           </div>
         )}
       </div>
+
+      {/* Product Trend Slide-Over Drawer */}
+      {trendDrawerItem && (
+        <div className="fixed inset-0 z-50 flex justify-end">
+          <div
+            className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs"
+            onClick={() => setTrendDrawerItem(null)}
+          />
+          <aside className="relative z-10 w-full max-w-lg bg-white h-full shadow-2xl border-l border-slate-200 flex flex-col">
+            <div className="px-5 py-4 border-b border-slate-200 flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <span className="text-[11px] font-mono font-semibold text-teal-700">
+                  {trendDrawerItem.product.sku} · {trendDrawerItem.product.category}
+                </span>
+                <h3 className="text-base font-bold text-slate-900 mt-1 leading-snug">
+                  {trendDrawerItem.product.productName}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTrendDrawerItem(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 shrink-0"
+                aria-label="Tutup tren produk"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-5 space-y-4">
+              {trendDrawerItem.trend ? (
+                <ProductTrendChart
+                  trend={trendDrawerItem.trend}
+                  compact
+                  showMonthlyTable
+                />
+              ) : (
+                <p className="text-xs text-slate-500">
+                  Belum ada data histori untuk produk ini.
+                </p>
+              )}
+            </div>
+          </aside>
+        </div>
+      )}
     </div>
   );
 };
