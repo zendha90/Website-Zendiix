@@ -1,12 +1,14 @@
 import * as XLSX from 'xlsx';
 import {
   AdCampaignStats,
+  DailyTrendPoint,
   HppMatchStatus,
   IncomeBreakdown,
   MasterCogsItem,
   MonthlyFinancialKPIs,
   ProductMonthlySale,
   ShopStats,
+  StoreFunnelMetrics,
 } from '../types/shopeeAnalytics';
 
 export const INDONESIAN_MONTHS = [
@@ -312,19 +314,77 @@ export async function readWorkbookTables(
   }
 }
 
-function findColumnKey(headers: string[], candidateKeywords: string[]): string | null {
+function findColumnKey(
+  headers: string[],
+  candidateKeywords: string[],
+  exactOnlyKeywords: string[] = []
+): string | null {
   const normPairs = headers.map((h) => ({ orig: h, norm: normalizeHeaderText(h) }));
-  // Exact match first
-  for (const kw of candidateKeywords) {
+  // Exact match first (both candidateKeywords and exactOnlyKeywords)
+  for (const kw of [...candidateKeywords, ...exactOnlyKeywords]) {
     const found = normPairs.find((p) => p.norm === kw);
     if (found) return found.orig;
   }
-  // Substring match
+  // Substring match only for specific candidateKeywords (never overly generic exactOnlyKeywords like "produk")
   for (const kw of candidateKeywords) {
     const found = normPairs.find((p) => p.norm.includes(kw));
     if (found) return found.orig;
   }
   return null;
+}
+
+function parseShopeeDate(raw: unknown): string | null {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 20000 && raw < 80000) {
+    const utcMs = Math.round((raw - 25569) * 86400 * 1000);
+    const d = new Date(utcMs);
+    if (!Number.isNaN(d.getTime())) {
+      const y = d.getUTCFullYear();
+      const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+      const day = String(d.getUTCDate()).padStart(2, '0');
+      return `${y}-${m}-${day}`;
+    }
+  }
+
+  const str = String(raw ?? '').trim();
+  if (!str) return null;
+
+  // DD-MM-YYYY or DD/MM/YYYY (e.g., "01-11-2026")
+  const dmy = str.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})(?:\s.*)?$/);
+  if (dmy) {
+    const day = Number(dmy[1]);
+    const mon = Number(dmy[2]);
+    const yr = Number(dmy[3]);
+    if (mon >= 1 && mon <= 12 && day >= 1 && day <= 31) {
+      return `${yr}-${String(mon).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    }
+  }
+
+  // YYYY-MM-DD or YYYY/MM/DD
+  const ymd = str.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:\s.*)?$/);
+  if (ymd) {
+    const yr = Number(ymd[1]);
+    const mon = Number(ymd[2]);
+    const day = Number(ymd[3]);
+    if (mon >= 1 && mon <= 12 && day >= 1 && day <= 31) {
+      return `${yr}-${String(mon).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    }
+  }
+
+  return null;
+}
+
+export interface ProductOverviewDailySummary {
+  daily: DailyTrendPoint[];
+  funnel: StoreFunnelMetrics;
+  totalGmv: number;
+  totalUnits: number;
+  visitors: number;
+  pageViews: number;
+  clicks: number;
+  cartAdds: number;
+  orders: number;
+  buyers: number;
+  conversionRate: number;
 }
 
 export interface ParsedFileResult<T> {
@@ -333,10 +393,12 @@ export interface ParsedFileResult<T> {
   missingColumns: string[];
   detectedSheet?: string;
   rowCount?: number;
+  reportKind?: 'sku' | 'daily_overview';
+  dailyOverview?: ProductOverviewDailySummary;
 }
 
 /**
- * 1. Parser for productoverview.xlsx / parentskudetail.*.xlsx
+ * 1. Parser for parentskudetail.*.xlsx (per-SKU) AND productoverview*.xlsx (daily aggregate or per-SKU)
  */
 export async function parseProductOverviewFile(
   file: File
@@ -348,7 +410,12 @@ export async function parseProductOverviewFile(
     'sku',
     'parent sku',
     'sku induk',
+    'tanggal',
+    'pengunjung produk',
+    'halaman produk dilihat',
     'produk terjual',
+    'produk pesanan siap dikirim',
+    'produk pesanan dibuat',
     'unit terjual',
     'terjual',
     'penjualan',
@@ -365,13 +432,192 @@ export async function parseProductOverviewFile(
   }
 
   const headers = bestTable.headers;
-  const colSku = findColumnKey(headers, ['kode variasi', 'sku variasi', 'variant sku', 'sku', 'kode produk', 'id produk']);
+  const colSku = findColumnKey(headers, ['kode variasi', 'sku variasi', 'variant sku', 'kode produk', 'id produk'], ['sku']);
   const colParentSku = findColumnKey(headers, ['sku induk', 'parent sku', 'kode induk']);
-  const colName = findColumnKey(headers, ['nama produk', 'product name', 'nama barang', 'produk']);
+  const colName = findColumnKey(
+    headers,
+    ['nama produk', 'product name', 'nama barang', 'nama variasi'],
+    ['produk', 'product']
+  );
+  const colDate = findColumnKey(headers, ['tanggal', 'date', 'waktu'], ['tgl']);
+
+  // Shopee "productoverview" export has a Tanggal column with aggregate daily metrics and NO product/SKU column
+  const isDailyOverview = Boolean(colDate && !colName && !colSku && !colParentSku);
+
+  if (isDailyOverview && colDate) {
+    const colVisitors = findColumnKey(headers, [
+      'pengunjung produk kunjungan',
+      'pengunjung produk',
+      'total pengunjung',
+      'pengunjung',
+      'visitors',
+    ]);
+    const colPageViews = findColumnKey(headers, [
+      'halaman produk dilihat',
+      'halaman dilihat',
+      'produk dilihat',
+      'page views',
+    ]);
+    const colClicks = findColumnKey(headers, ['klik pencarian', 'jumlah klik', 'clicks'], ['klik']);
+    const colCartAdds = findColumnKey(headers, [
+      'dimasukkan ke keranjang produk',
+      'dimasukkan ke keranjang',
+      'produk ditambahkan ke keranjang',
+      'cart adds',
+    ]);
+    const colOrders = findColumnKey(headers, [
+      'total pesanan siap dikirim',
+      'total pesanan dibuat',
+      'total pesanan',
+      'pesanan siap dikirim',
+      'total orders',
+    ]);
+    const colBuyers = findColumnKey(headers, [
+      'total pembeli pesanan siap dikirim',
+      'total pembeli pesanan dibuat',
+      'total pembeli',
+      'pembeli',
+    ]);
+    const colDailyUnits = findColumnKey(headers, [
+      'produk pesanan siap dikirim',
+      'produk terjual pesanan siap dikirim',
+      'produk pesanan dibuat',
+      'produk terjual pesanan dibuat',
+      'produk siap dikirim',
+      'produk dipesan',
+      'unit terjual',
+      'produk terjual',
+      'jumlah terjual',
+      'units sold',
+      'terjual',
+    ]);
+    const colDailyGmv = findColumnKey(headers, [
+      'penjualan pesanan siap dikirim idr',
+      'total penjualan pesanan dibuat idr',
+      'penjualan pesanan dibuat idr',
+      'total penjualan idr',
+      'penjualan idr',
+      'total penjualan',
+      'omzet penjualan',
+      'omzet',
+      'gmv',
+      'penjualan',
+    ]);
+    const colDailyConv = findColumnKey(headers, [
+      'tingkat konversi pesanan siap dikirim',
+      'tingkat konversi pesanan yang dibuat',
+      'tingkat konversi pesanan dibuat',
+      'tingkat konversi',
+      'conversion rate',
+      'konversi',
+    ]);
+
+    const daily: DailyTrendPoint[] = [];
+    let totalGmv = 0;
+    let totalUnits = 0;
+    let visitors = 0;
+    let pageViews = 0;
+    let clicks = 0;
+    let cartAdds = 0;
+    let orders = 0;
+    let buyers = 0;
+    let convSum = 0;
+    let convCount = 0;
+
+    for (const row of bestTable.rawRows) {
+      if (isSummaryTotalRow(Object.values(row))) continue;
+      const isoDate = parseShopeeDate(row[colDate]);
+      if (!isoDate) continue;
+
+      const dayVisitors = colVisitors ? Math.max(0, Math.round(parseIndoNumber(row[colVisitors]))) : 0;
+      const dayViews = colPageViews ? Math.max(0, Math.round(parseIndoNumber(row[colPageViews]))) : 0;
+      const dayClicks = colClicks ? Math.max(0, Math.round(parseIndoNumber(row[colClicks]))) : 0;
+      const dayCartAdds = colCartAdds ? Math.max(0, Math.round(parseIndoNumber(row[colCartAdds]))) : 0;
+      const dayBuyers = colBuyers ? Math.max(0, Math.round(parseIndoNumber(row[colBuyers]))) : 0;
+      const dayOrders = colOrders
+        ? Math.max(0, Math.round(parseIndoNumber(row[colOrders])))
+        : dayBuyers;
+      const dayUnits = colDailyUnits ? Math.max(0, Math.round(parseIndoNumber(row[colDailyUnits]))) : 0;
+      const daySales = colDailyGmv ? Math.max(0, Math.round(parseIndoNumber(row[colDailyGmv]))) : 0;
+      let dayConv = colDailyConv ? parseIndoPercent(row[colDailyConv]) : 0;
+      if (!dayConv && dayVisitors > 0 && dayOrders > 0) {
+        dayConv = Number(((dayOrders / dayVisitors) * 100).toFixed(2));
+      }
+
+      daily.push({
+        date: isoDate,
+        sales: daySales,
+        orders: dayOrders || dayUnits,
+        visitors: dayVisitors,
+        clicks: dayClicks,
+        conversion: dayConv,
+      });
+
+      totalGmv += daySales;
+      totalUnits += dayUnits;
+      visitors += dayVisitors;
+      pageViews += dayViews;
+      clicks += dayClicks;
+      cartAdds += dayCartAdds;
+      buyers += dayBuyers;
+      orders += dayOrders;
+      if (dayConv > 0) {
+        convSum += dayConv;
+        convCount += 1;
+      }
+    }
+
+    daily.sort((a, b) => a.date.localeCompare(b.date));
+
+    const effectiveOrders = orders || buyers || totalUnits;
+    const conversionRate =
+      visitors > 0 && effectiveOrders > 0
+        ? Number(((effectiveOrders / visitors) * 100).toFixed(2))
+        : convCount > 0
+          ? Number((convSum / convCount).toFixed(2))
+          : 0;
+
+    const warnings: string[] = [];
+    if (daily.length === 0) {
+      warnings.push(`Ikhtisar Produk Harian (${file.name}): tidak ditemukan baris tanggal yang valid.`);
+    }
+
+    return {
+      data: [],
+      warnings,
+      missingColumns: [],
+      detectedSheet: bestTable.sheetName,
+      rowCount: daily.length,
+      reportKind: 'daily_overview',
+      dailyOverview: {
+        daily,
+        funnel: {
+          views: pageViews || visitors,
+          clicks,
+          cartAdds,
+          orders: effectiveOrders,
+        },
+        totalGmv,
+        totalUnits,
+        visitors,
+        pageViews,
+        clicks,
+        cartAdds,
+        orders: effectiveOrders,
+        buyers,
+        conversionRate,
+      },
+    };
+  }
+
   const colCategory = findColumnKey(headers, ['kategori', 'category']);
   const colUnits = findColumnKey(headers, [
-    'produk terjual pesanan dibuat',
     'produk terjual pesanan siap dikirim',
+    'produk terjual pesanan dibuat',
+    'produk pesanan siap dikirim',
+    'produk pesanan dibuat',
+    'produk siap dikirim',
+    'produk dipesan',
     'unit terjual',
     'produk terjual',
     'jumlah terjual',
@@ -381,6 +627,7 @@ export async function parseProductOverviewFile(
   ]);
   const colGmv = findColumnKey(headers, [
     'penjualan pesanan siap dikirim idr',
+    'total penjualan pesanan dibuat idr',
     'penjualan pesanan dibuat idr',
     'total penjualan idr',
     'total penjualan',
@@ -389,6 +636,26 @@ export async function parseProductOverviewFile(
     'omzet',
     'gmv',
     'penjualan',
+  ]);
+  const colViews = findColumnKey(headers, [
+    'halaman produk dilihat',
+    'pengunjung produk kunjungan',
+    'pengunjung produk',
+    'halaman dilihat',
+    'produk dilihat',
+  ]);
+  const colClicks = findColumnKey(headers, ['klik pencarian', 'jumlah klik', 'clicks'], ['klik']);
+  const colCartAdds = findColumnKey(headers, [
+    'dimasukkan ke keranjang produk',
+    'dimasukkan ke keranjang',
+    'cart adds',
+  ]);
+  const colConv = findColumnKey(headers, [
+    'tingkat konversi pesanan siap dikirim',
+    'tingkat konversi pesanan yang dibuat',
+    'tingkat konversi pesanan dibuat',
+    'tingkat konversi',
+    'conversion rate',
   ]);
 
   const missingColumns: string[] = [];
@@ -402,6 +669,7 @@ export async function parseProductOverviewFile(
       warnings: [`Kolom wajib tidak ditemukan di "${file.name}": ${missingColumns.join(', ')}`],
       missingColumns,
       detectedSheet: bestTable.sheetName,
+      reportKind: 'sku',
     };
   }
 
@@ -426,6 +694,12 @@ export async function parseProductOverviewFile(
     const sku = rawSku || rawParent || `SKU-${rowIndex}`;
     const parentSku = rawParent || sku;
     const productName = rawName || sku;
+    const roundedUnits = Math.max(0, Math.round(units));
+    const roundedGmv = Math.max(0, Math.round(gmv));
+    const views = colViews ? Math.max(0, Math.round(parseIndoNumber(row[colViews]))) : undefined;
+    const clicks = colClicks ? Math.max(0, Math.round(parseIndoNumber(row[colClicks]))) : undefined;
+    const cartAdds = colCartAdds ? Math.max(0, Math.round(parseIndoNumber(row[colCartAdds]))) : undefined;
+    const conversionRate = colConv ? parseIndoPercent(row[colConv]) : undefined;
 
     parsed.push({
       id: `${sku}__${rowIndex}`,
@@ -433,8 +707,13 @@ export async function parseProductOverviewFile(
       parentSku,
       productName,
       category: rawCategory || 'Umum',
-      unitsSold: Math.max(0, Math.round(units)),
-      gmv: Math.max(0, Math.round(gmv)),
+      unitsSold: roundedUnits,
+      gmv: roundedGmv,
+      sellingPrice: roundedUnits > 0 ? Math.round(roundedGmv / roundedUnits) : undefined,
+      views,
+      clicks,
+      cartAdds,
+      conversionRate,
     });
   }
 
@@ -452,6 +731,7 @@ export async function parseProductOverviewFile(
     missingColumns,
     detectedSheet: bestTable.sheetName,
     rowCount: parsed.length,
+    reportKind: 'sku',
   };
 }
 
@@ -723,9 +1003,9 @@ export async function parseMasterPriceFile(file: File): Promise<ParsedFileResult
   // Process all non-empty product sheets (e.g. Daftar Harga.xlsx often has Softlens + Aksesoris sheets)
   for (const table of tables) {
     const headers = table.headers;
-    const colSku = findColumnKey(headers, ['kode variasi', 'sku', 'kode barang', 'kode produk', 'et_title_variation_sku', 'variation sku']);
+    const colSku = findColumnKey(headers, ['kode variasi', 'kode barang', 'kode produk', 'et_title_variation_sku', 'variation sku'], ['sku']);
     const colParent = findColumnKey(headers, ['sku induk', 'parent sku', 'et_title_parent_sku', 'kode induk']);
-    const colName = findColumnKey(headers, ['nama produk', 'nama barang', 'product name', 'et_title_product_name', 'produk']);
+    const colName = findColumnKey(headers, ['nama produk', 'nama barang', 'product name', 'et_title_product_name'], ['produk']);
     const colCat = findColumnKey(headers, ['kategori', 'category', 'et_title_category']);
     const colHpp = findColumnKey(headers, ['harga beli', 'hpp', 'cogs', 'harga modal', 'modal']);
     const colSell = findColumnKey(headers, ['harga jual', 'harga', 'price', 'et_title_price']);
@@ -1288,14 +1568,28 @@ export function aggregateYtdPeriod(
   };
 }
 
-export type ReportSlotKey = 'productOverview' | 'shopStats' | 'ads' | 'masterPrice' | 'income';
+export type ReportSlotKey =
+  | 'productOverview'
+  | 'productDaily'
+  | 'shopStats'
+  | 'ads'
+  | 'masterPrice'
+  | 'income';
 
 export function classifyDroppedFiles(files: File[]): Partial<Record<ReportSlotKey, File>> {
   const assigned: Partial<Record<ReportSlotKey, File>> = {};
   for (const file of files) {
     const name = file.name.toLowerCase();
-    if (name.includes('productoverview') || name.includes('parentskudetail') || name.includes('produk')) {
+    if (name.includes('parentskudetail') || name.includes('parent_sku') || name.includes('rincian_produk')) {
       assigned.productOverview = file;
+    } else if (name.includes('productoverview') || name.includes('ikhtisar_produk') || name.includes('ikhtisar produk')) {
+      assigned.productDaily = file;
+    } else if (name.includes('produk')) {
+      if (!assigned.productOverview) {
+        assigned.productOverview = file;
+      } else {
+        assigned.productDaily = file;
+      }
     } else if (name.includes('shop-stats') || name.includes('statistik') || name.includes('shop_stats')) {
       assigned.shopStats = file;
     } else if (name.includes('iklan') || name.includes('ads') || name.endsWith('.csv')) {
@@ -1310,15 +1604,15 @@ export function classifyDroppedFiles(files: File[]): Partial<Record<ReportSlotKe
 }
 
 /**
- * Build real downloadable 5 Shopee sample files (for "Unduh 5 File Template Excel/CSV" & "Gunakan File Contoh Otomatis")
+ * Build real downloadable Shopee sample files
  */
 export function buildSampleReportFiles(month: number, year: number): Record<ReportSlotKey, File> {
   const mStr = String(month).padStart(2, '0');
 
-  // 1. productoverview.xlsx
+  // 1. parentskudetail (per-SKU)
   const prodWs = XLSX.utils.aoa_to_sheet([
-    ['Catatan: Data contoh laporan produk Shopee Seller Centre'],
-    ['Kode Variasi', 'SKU Induk', 'Nama Produk', 'Kategori', 'Produk Terjual (Pesanan Siap Dikirim)', 'Penjualan (Pesanan Siap Dikirim) (IDR)'],
+    ['Catatan: Data contoh laporan rincian produk per SKU Shopee Seller Centre'],
+    ['Kode Variasi', 'SKU Induk', 'Nama Produk', 'Kategori', 'Produk (Pesanan Siap Dikirim)', 'Penjualan (Pesanan Siap Dikirim) (IDR)'],
     ['ZDX-MCR-ALM-00', 'ZDX-MCR', 'Macaron Almond Brown Normal (0.00)', 'Softlens Natural', 440, 17160000],
     ['ZDX-MCR-BRY-00', 'ZDX-MCR', 'Macaron Berry Blue Normal (0.00)', 'Softlens Natural', 350, 13650000],
     ['ZDX-NMD-CRM-00', 'ZDX-NMD', 'New More Dubai Caramel Brown Normal', 'Softlens Natural', 310, 13950000],
@@ -1330,10 +1624,20 @@ export function buildSampleReportFiles(month: number, year: number): Record<Repo
     ['Total', '', '', '', 2410, 92845000],
   ]);
   const prodWb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(prodWb, prodWs, 'productoverview');
+  XLSX.utils.book_append_sheet(prodWb, prodWs, 'parentskudetail');
   const prodBuf = XLSX.write(prodWb, { type: 'array', bookType: 'xlsx' });
 
-  // 2. shopee-shop-stats.xlsx
+  // 2. productoverview (daily aggregate)
+  const dailyWs = XLSX.utils.aoa_to_sheet([
+    ['Tanggal', 'Pengunjung Produk (Kunjungan)', 'Halaman Produk Dilihat', 'Klik Pencarian', 'Dimasukkan ke Keranjang (Produk)', 'Total Pembeli (Pesanan Siap Dikirim)', 'Produk (Pesanan Siap Dikirim)', 'Penjualan (Pesanan Siap Dikirim) (IDR)', 'Tingkat Konversi (Pesanan Siap Dikirim)'],
+    [`01-${mStr}-${year}`, 188, 435, 118, 68, 14, 23, 1343475, '7,45%'],
+    [`02-${mStr}-${year}`, 167, 435, 93, 52, 13, 20, 1387193, '7,78%'],
+  ]);
+  const dailyWb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(dailyWb, dailyWs, 'Sheet1');
+  const dailyBuf = XLSX.write(dailyWb, { type: 'array', bookType: 'xlsx' });
+
+  // 3. shopee-shop-stats.xlsx
   const shopWs = XLSX.utils.aoa_to_sheet([
     ['Periode', `01/${mStr}/${year} - 30/${mStr}/${year}`],
     ['Total Pesanan (Pesanan Siap Dikirim)', 'Total Pembeli', 'Total Pengunjung', 'Halaman Dilihat', 'Tingkat Konversi (Pesanan Dibuat)', 'Tingkat Pembelian Berulang'],
@@ -1343,7 +1647,7 @@ export function buildSampleReportFiles(month: number, year: number): Record<Repo
   XLSX.utils.book_append_sheet(shopWb, shopWs, 'Shop Stats');
   const shopBuf = XLSX.write(shopWb, { type: 'array', bookType: 'xlsx' });
 
-  // 3. Data Keseluruhan Iklan Shopee.csv
+  // 4. Data Keseluruhan Iklan Shopee.csv
   const adsCsv = [
     'Catatan,Laporan Data Keseluruhan Iklan Shopee',
     'Urutan,Nama Iklan,Status,Dilihat,Jumlah Klik,Persentase Klik,Biaya,Omzet Penjualan,Efektivitas Iklan (ROAS),CIR',
@@ -1352,7 +1656,7 @@ export function buildSampleReportFiles(month: number, year: number): Record<Repo
     'Total,,,505000,18850,3.73%,6450000,49500000,7.67,13.03%',
   ].join('\n');
 
-  // 4. Daftar Harga.xlsx
+  // 5. Daftar Harga.xlsx
   const priceWs = XLSX.utils.aoa_to_sheet([
     ['SKU', 'SKU Induk', 'Nama Produk', 'Kategori', 'Harga Jual', 'Harga Beli'],
     ['ZDX-MCR-ALM-00', 'ZDX-MCR', 'Macaron Almond Brown Normal (0.00)', 'Softlens Natural', 39000, 21500],
@@ -1368,7 +1672,7 @@ export function buildSampleReportFiles(month: number, year: number): Record<Repo
   XLSX.utils.book_append_sheet(priceWb, priceWs, 'Daftar Harga');
   const priceBuf = XLSX.write(priceWb, { type: 'array', bookType: 'xlsx' });
 
-  // 5. Income.sudah dilepas.xlsx
+  // 6. Income.sudah dilepas.xlsx
   const incWs = XLSX.utils.aoa_to_sheet([
     ['Waktu Data: Penghasilan Sudah Dilepas Shopee'],
     ['No. Pesanan', 'Harga Asli Produk', 'Total Penghasilan', 'Biaya Administrasi', 'Biaya Layanan', 'Gratis Ongkir Xtra', 'Cashback Xtra', 'Selisih Ongkir', 'Voucher Ditanggung Penjual', 'Biaya Lainnya'],
@@ -1380,7 +1684,10 @@ export function buildSampleReportFiles(month: number, year: number): Record<Repo
   const incBuf = XLSX.write(incWb, { type: 'array', bookType: 'xlsx' });
 
   return {
-    productOverview: new File([prodBuf], `productoverview_${year}_${mStr}.xlsx`, {
+    productOverview: new File([prodBuf], `parentskudetail_${year}_${mStr}.xlsx`, {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    }),
+    productDaily: new File([dailyBuf], `productoverview_${year}_${mStr}.xlsx`, {
       type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     }),
     shopStats: new File([shopBuf], `shopee-shop-stats_${year}_${mStr}.xlsx`, {

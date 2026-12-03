@@ -2,10 +2,9 @@ import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
-  Download,
   FileSpreadsheet,
+  FolderOpen,
   Loader2,
-  Sparkles,
   Upload,
   X,
 } from 'lucide-react';
@@ -15,7 +14,6 @@ import {
   ProductMonthlySale,
 } from '../../types/shopeeAnalytics';
 import {
-  buildSampleReportFiles,
   classifyDroppedFiles,
   formatNumber,
   formatPercent,
@@ -28,8 +26,8 @@ import {
   parseMasterPriceFile,
   parseProductOverviewFile,
   parseShopStatsFile,
+  ProductOverviewDailySummary,
   ReportSlotKey,
-  triggerFileDownload,
 } from '../../utils/shopeeParsers';
 
 interface MonthlyUploadModalProps {
@@ -44,34 +42,52 @@ interface MonthlyUploadModalProps {
   ) => Promise<{ ok: boolean; conflict?: boolean; error?: string }>;
 }
 
-const SLOT_LABELS: { key: ReportSlotKey; title: string; hint: string; required: boolean }[] = [
+const SLOT_LABELS: {
+  key: ReportSlotKey;
+  title: string;
+  location: string;
+  hint: string;
+  required: boolean;
+}[] = [
   {
     key: 'productOverview',
-    title: '1. Laporan Produk (productoverview / parentskudetail.xlsx)',
-    hint: 'Kolom SKU, Nama Produk, Unit Terjual, Penjualan (GMV)',
+    title: '1. Rincian Per Produk / SKU (parentskudetail*.xlsx)',
+    location: 'Data > Performa Toko > Produk > Performa Produk',
+    hint: 'Kolom Kode Variasi/SKU, Nama Produk, Produk Terjual, Penjualan (GMV)',
     required: true,
   },
   {
+    key: 'productDaily',
+    title: '2. Laporan Produk Harian (productoverview*.xlsx)',
+    location: 'Data > Performa Toko > Produk',
+    hint: 'Ringkasan harian per Tanggal: Pengunjung, Dilihat, Keranjang, Penjualan & Konversi',
+    required: false,
+  },
+  {
     key: 'shopStats',
-    title: '2. Statistik Toko (shopee-shop-stats.xlsx)',
+    title: '3. Statistik Toko (*.shopee-shop-stats.*.xlsx)',
+    location: 'Data > Performa Toko > Tinjauan',
     hint: 'Total Pesanan, Pembeli, Pengunjung, Konversi, Repeat Rate',
     required: false,
   },
   {
     key: 'ads',
-    title: '3. Data Iklan (Data Keseluruhan Iklan Shopee.csv / .xlsx)',
+    title: '4. Data Iklan (Data+Keseluruhan+Iklan+Shopee*.csv)',
+    location: 'Pusat Promosi > Iklan > Download Data > Data Keseluruhan Iklan',
     hint: 'Impresi, Klik, CTR, Biaya Iklan, Omzet Iklan, ROAS, CIR',
     required: false,
   },
   {
     key: 'masterPrice',
-    title: '4. Daftar Harga / mass_update_basic_info (Opsional jika Master HPP ada)',
+    title: '5. Daftar Harga / mass_update_basic_info (Opsional)',
+    location: 'Produk > Produk Saya > Tools Massal > Info Dasar / Daftar Harga',
     hint: 'Menambah / memperbarui Master HPP & Kategori produk',
     required: false,
   },
   {
     key: 'income',
-    title: '5. Penghasilan Dilepas (Income.sudah dilepas.xlsx)',
+    title: '6. Penghasilan Dilepas (Income.sudah dilepas*.xlsx)',
+    location: 'Keuangan > Penghasilan Saya > Sudah Dilepas',
     hint: 'GMV Kotor, Penghasilan Bersih, Admin, Layanan, Gratis Ongkir/Cashback Xtra',
     required: true,
   },
@@ -112,28 +128,10 @@ export const MonthlyUploadModal: React.FC<MonthlyUploadModalProps> = ({
     setParseError(null);
   };
 
-  const handleUseSampleFiles = () => {
-    const sample = buildSampleReportFiles(month, year);
-    setFiles(sample);
-    setParsedPeriod(null);
-    setParseError(null);
-    setParseWarnings([]);
-  };
-
-  const handleDownload5Templates = () => {
-    const sample = buildSampleReportFiles(month, year);
-    const list: File[] = Object.values(sample);
-    list.forEach((file, idx) => {
-      setTimeout(() => {
-        triggerFileDownload(file, file.name);
-      }, idx * 180);
-    });
-  };
-
   const handleParseReports = async () => {
-    if (!files.productOverview && !files.income) {
+    if (!files.productOverview && !files.productDaily && !files.income) {
       setParseError(
-        'Minimal unggah Laporan Produk (productoverview) atau Penghasilan Dilepas (Income.sudah dilepas) untuk memproses periode.'
+        'Minimal unggah Rincian/Ikhtisar Produk (parentskudetail / productoverview) atau Penghasilan Dilepas (Income.sudah dilepas) untuk memproses periode.'
       );
       return;
     }
@@ -197,8 +195,6 @@ export const MonthlyUploadModal: React.FC<MonthlyUploadModalProps> = ({
         if (shopRes.data) {
           shopStats = shopRes.data;
         }
-      } else {
-        warnings.push('File Statistik Toko tidak diunggah: metrik pengunjung & konversi bernilai 0.');
       }
 
       // 4. Ads
@@ -222,47 +218,77 @@ export const MonthlyUploadModal: React.FC<MonthlyUploadModalProps> = ({
         warnings.push('File Iklan Shopee tidak diunggah: biaya & omzet iklan bernilai Rp 0.');
       }
 
-      // 5. Product Overview -> Match with Master HPP (keep ALL parsed SKUs)
-      const products: ProductMonthlySale[] = [];
-      let productTotalGmv = 0;
+      // 5. Product Reports (supports both per-SKU parentskudetail and daily aggregate productoverview)
+      const rawProducts: NonNullable<Awaited<ReturnType<typeof parseProductOverviewFile>>['data']> = [];
+      let dailyOverview: ProductOverviewDailySummary | undefined;
 
-      if (files.productOverview) {
-        const prodRes = await parseProductOverviewFile(files.productOverview);
+      const productFilesToParse = [files.productOverview, files.productDaily].filter(
+        (f, idx, arr): f is File => Boolean(f) && arr.indexOf(f) === idx
+      );
+
+      for (const prodFile of productFilesToParse) {
+        const prodRes = await parseProductOverviewFile(prodFile);
         warnings.push(...prodRes.warnings);
-        const rawProducts = prodRes.data || [];
-        productTotalGmv = rawProducts.reduce((s, r) => s + r.gmv, 0);
-
-        const baseGmvForFee = incomeData.totalGrossGmv || productTotalGmv;
-        const feeRate =
-          baseGmvForFee > 0 && incomeData.totalDeductions > 0
-            ? incomeData.totalDeductions / baseGmvForFee
-            : 0;
-
-        rawProducts.forEach((raw, idx) => {
-          const match = matchProductHpp(raw.sku, raw.parentSku, raw.productName, activeMaster);
-          const totalHpp = Math.round(match.hppUnit * raw.unitsSold);
-          const estFee = Math.round(raw.gmv * feeRate);
-          const netMarginEstimate = raw.gmv - estFee - totalHpp;
-          const marginPercent = raw.gmv > 0 ? (netMarginEstimate / raw.gmv) * 100 : 0;
-
-          products.push({
-            id: `${periodId}_${raw.sku || idx}`,
-            sku: raw.sku,
-            parentSku: raw.parentSku,
-            productName: raw.productName,
-            category: raw.category && raw.category !== 'Umum' ? raw.category : match.category,
-            unitsSold: raw.unitsSold,
-            gmv: raw.gmv,
-            hppUnit: match.hppUnit,
-            totalHpp,
-            netMarginEstimate,
-            marginPercent,
-            matchedStatus: match.matchedStatus,
-          });
-        });
+        if (prodRes.reportKind === 'daily_overview' && prodRes.dailyOverview) {
+          dailyOverview = prodRes.dailyOverview;
+        } else if (prodRes.data && prodRes.data.length > 0) {
+          rawProducts.push(...prodRes.data);
+        }
       }
 
-      const totalGmv = incomeData.totalGrossGmv || productTotalGmv;
+      if (dailyOverview) {
+        if (!shopStats.visitors) shopStats.visitors = dailyOverview.visitors;
+        if (!shopStats.pageViews) shopStats.pageViews = dailyOverview.pageViews;
+        if (!shopStats.totalOrders) shopStats.totalOrders = dailyOverview.orders;
+        if (!shopStats.totalBuyers) shopStats.totalBuyers = dailyOverview.buyers;
+        if (!shopStats.conversionRate) shopStats.conversionRate = dailyOverview.conversionRate;
+      } else if (!files.shopStats) {
+        warnings.push('File Statistik Toko tidak diunggah: metrik pengunjung & konversi bernilai 0.');
+      }
+
+      if (dailyOverview && rawProducts.length === 0 && dailyOverview.daily.length > 0) {
+        warnings.push(
+          `Ikhtisar Produk Harian (${dailyOverview.daily.length} hari) berhasil dibaca untuk tren harian, funnel & konversi. Untuk rincian margin per SKU, tambahkan file parentskudetail.xlsx jika tersedia.`
+        );
+      }
+
+      const products: ProductMonthlySale[] = [];
+      const productTotalGmv = rawProducts.reduce((s, r) => s + r.gmv, 0);
+      const baseGmvForFee = incomeData.totalGrossGmv || productTotalGmv || (dailyOverview?.totalGmv ?? 0);
+      const feeRate =
+        baseGmvForFee > 0 && incomeData.totalDeductions > 0
+          ? incomeData.totalDeductions / baseGmvForFee
+          : 0;
+
+      rawProducts.forEach((raw, idx) => {
+        const match = matchProductHpp(raw.sku, raw.parentSku, raw.productName, activeMaster);
+        const totalHpp = Math.round(match.hppUnit * raw.unitsSold);
+        const estFee = Math.round(raw.gmv * feeRate);
+        const netMarginEstimate = raw.gmv - estFee - totalHpp;
+        const marginPercent = raw.gmv > 0 ? (netMarginEstimate / raw.gmv) * 100 : 0;
+
+        products.push({
+          id: `${periodId}_${raw.sku || idx}`,
+          sku: raw.sku,
+          parentSku: raw.parentSku,
+          productName: raw.productName,
+          category: raw.category && raw.category !== 'Umum' ? raw.category : match.category,
+          unitsSold: raw.unitsSold,
+          gmv: raw.gmv,
+          sellingPrice: raw.sellingPrice,
+          views: raw.views,
+          clicks: raw.clicks,
+          cartAdds: raw.cartAdds,
+          conversionRate: raw.conversionRate,
+          hppUnit: match.hppUnit,
+          totalHpp,
+          netMarginEstimate,
+          marginPercent,
+          matchedStatus: match.matchedStatus,
+        });
+      });
+
+      const totalGmv = incomeData.totalGrossGmv || productTotalGmv || (dailyOverview?.totalGmv ?? 0);
       const netIncome = incomeData.netDisbursedIncome;
       const totalDeductions =
         incomeData.totalDeductions || Math.max(0, totalGmv - netIncome);
@@ -300,6 +326,8 @@ export const MonthlyUploadModal: React.FC<MonthlyUploadModalProps> = ({
           totalDeductions,
         },
         products,
+        daily: dailyOverview?.daily,
+        funnel: dailyOverview?.funnel,
         warnings,
         source: 'upload',
         updatedAt: new Date().toISOString(),
@@ -354,7 +382,7 @@ export const MonthlyUploadModal: React.FC<MonthlyUploadModalProps> = ({
           <div>
             <h2 className="text-base font-bold text-slate-900">Upload Laporan Bulanan Shopee</h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Unggah hingga 5 file laporan Shopee Seller Centre. Nama file dideteksi otomatis saat drag & drop.
+              Unggah file laporan Shopee Seller Centre. Nama file dideteksi otomatis saat drag & drop.
             </p>
           </div>
           <button
@@ -408,25 +436,6 @@ export const MonthlyUploadModal: React.FC<MonthlyUploadModalProps> = ({
                 </span>
               </div>
             </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={handleUseSampleFiles}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold transition-colors whitespace-nowrap"
-              >
-                <Sparkles className="w-3.5 h-3.5" />
-                Gunakan File Contoh Otomatis (1-Click Test)
-              </button>
-              <button
-                type="button"
-                onClick={handleDownload5Templates}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold transition-colors whitespace-nowrap"
-              >
-                <Download className="w-3.5 h-3.5" />
-                Unduh 5 File Template Excel/CSV
-              </button>
-            </div>
           </div>
 
           {/* Multi-file Dropzone */}
@@ -447,29 +456,33 @@ export const MonthlyUploadModal: React.FC<MonthlyUploadModalProps> = ({
             />
             <Upload className="w-5 h-5 text-teal-600 mx-auto mb-1.5" />
             <p className="text-xs font-semibold text-slate-800">
-              Drag & drop ke-5 file sekaligus di sini, atau klik untuk memilih banyak file
+              Drag & drop file laporan Shopee sekaligus di sini, atau klik untuk memilih banyak file
             </p>
             <p className="text-[11px] text-slate-500 mt-0.5">
-              Otomatis mencocokkan nama file: productoverview / shop-stats / Iklan / Daftar Harga / Income.sudah dilepas
+              Otomatis mencocokkan: parentskudetail / productoverview / shop-stats / Iklan / Daftar Harga / Income
             </p>
           </label>
 
-          {/* 5 File Slots */}
+          {/* File Slots */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {SLOT_LABELS.map((slot) => {
               const selected = files[slot.key];
               return (
                 <div
                   key={slot.key}
-                  className={`border rounded-xl p-3 flex items-center justify-between gap-3 ${
+                  className={`border rounded-xl p-3 flex items-start justify-between gap-3 ${
                     selected
                       ? 'border-teal-300 bg-teal-50/40'
                       : 'border-slate-200 bg-white'
                   }`}
                 >
-                  <div className="min-w-0">
-                    <p className="text-xs font-semibold text-slate-900 truncate">{slot.title}</p>
-                    <p className="text-[11px] text-slate-500 truncate mt-0.5">
+                  <div className="min-w-0 space-y-1">
+                    <p className="text-xs font-semibold text-slate-900 leading-snug">{slot.title}</p>
+                    <p className="text-[11px] font-medium text-teal-700 flex items-start gap-1 leading-snug">
+                      <FolderOpen className="w-3 h-3 shrink-0 mt-0.5 text-teal-600" />
+                      <span>{slot.location}</span>
+                    </p>
+                    <p className="text-[11px] text-slate-500 truncate">
                       {selected ? `Terpilih: ${selected.name}` : slot.hint}
                     </p>
                   </div>
@@ -512,6 +525,9 @@ export const MonthlyUploadModal: React.FC<MonthlyUploadModalProps> = ({
                 </div>
                 <span className="text-xs font-mono text-slate-600">
                   {parsedPeriod.products.length} SKU terdeteksi
+                  {parsedPeriod.daily && parsedPeriod.daily.length > 0
+                    ? ` • ${parsedPeriod.daily.length} hari terdeteksi`
+                    : ''}
                 </span>
               </div>
 
@@ -580,7 +596,7 @@ export const MonthlyUploadModal: React.FC<MonthlyUploadModalProps> = ({
         {/* Footer */}
         <div className="px-6 py-4 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3">
           <span className="text-xs text-slate-500">
-            {Object.keys(files).length} / 5 file dipilih
+            {Object.keys(files).length} / {SLOT_LABELS.length} file dipilih
           </span>
           <div className="flex items-center gap-2.5">
             <button
