@@ -139,3 +139,34 @@ export const reviews = mysqlTable('reviews', {
   isPinned: boolean('is_pinned').default(false),
   createdAt: timestamp('created_at').defaultNow(),
 });
+
+export const shopeeAnalyticsPeriods = mysqlTable('shopee_analytics_periods', {
+  periodId: varchar('period_id', { length: 32 }).primaryKey(),
+  month: int('month').notNull(),
+  year: int('year').notNull(),
+  label: varchar('label', { length: 120 }).notNull(),
+  totalGmv: double('total_gmv').notNull(),
+  netIncome: double('net_income').notNull(),
+  totalDeductions: double('total_deductions').notNull(),
+  totalCogs: double('total_cogs').notNull(),
+  adSpend: double('ad_spend').notNull(),
+  netProfit: double('net_profit').notNull(),
+  roas: double('roas').notNull(),
+  profitMargin: double('profit_margin').notNull(),
+  payloadJson: text('payload_json').notNull(),
+  updatedAt: varchar('updated_at', { length: 64 }).notNull(),
+});
+
+export const shopeeAnalyticsMasterCogs = mysqlTable('shopee_analytics_master_cogs', {
+  id: varchar('id', { length: 255 }).primaryKey(),
+  sku: varchar('sku', { length: 255 }).notNull(),
+  parentSku: varchar('parent_sku', { length: 255 }).notNull(),
+  productName: varchar('product_name', { length: 500 }).notNull(),
+  category: varchar('category', { length: 255 }).notNull(),
+  sellingPrice: double('selling_price').default(0),
+  hpp: double('hpp').default(0),
+  updatedAt: varchar('updated_at', { length: 64 }).notNull(),
+}, (table) => ({
+  skuIdx: index('shopee_master_sku_idx').on(table.sku),
+}));
+

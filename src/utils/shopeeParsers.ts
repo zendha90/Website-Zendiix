@@ -1,9 +1,14 @@
 import * as XLSX from 'xlsx';
 import {
+  AdCampaignItem,
   AdCampaignStats,
   DailyTrendPoint,
   HppMatchStatus,
+  IncomeAdjustmentItem,
   IncomeBreakdown,
+  IncomeCourierStat,
+  IncomePaymentMethodStat,
+  IncomeSkuAggregate,
   MasterCogsItem,
   MonthlyFinancialKPIs,
   ProductMonthlySale,
@@ -395,6 +400,7 @@ export interface ParsedFileResult<T> {
   rowCount?: number;
   reportKind?: 'sku' | 'daily_overview';
   dailyOverview?: ProductOverviewDailySummary;
+  campaigns?: AdCampaignItem[];
 }
 
 /**
@@ -918,6 +924,7 @@ export async function parseProductOverviewFile(
       id: `${sku}__${rowIndex}`,
       sku,
       parentSku,
+      productCode: resolvedProdCode || undefined,
       productName,
       category: resolvedCategory,
       unitsSold: roundedUnits,
@@ -1093,11 +1100,31 @@ export async function parseShopStatsFile(file: File): Promise<ParsedFileResult<S
   };
 }
 
+function cleanAdCellText(val: unknown): string {
+  const s = String(val ?? '').replace(/\s+/g, ' ').trim();
+  if (!s) return '';
+  const lower = s.toLowerCase();
+  if (lower === '-' || lower === '--' || lower === '---' || lower === 'n/a' || lower === 'null') {
+    return '';
+  }
+  return s;
+}
+
+export function stripAdTitleSuffix(name: string): string {
+  return String(name || '')
+    .replace(/\s*\[\d+\]\s*$/g, '')
+    .replace(/\s*\(\d+\)\s*$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 /**
  * 3. Parser for Data Keseluruhan Iklan Shopee.csv / .xlsx
  */
 export async function parseAdsFile(file: File): Promise<ParsedFileResult<AdCampaignStats>> {
   const keywords = [
+    'nama iklan',
+    'kode produk',
     'dilihat',
     'impresi',
     'jumlah klik',
@@ -1106,8 +1133,10 @@ export async function parseAdsFile(file: File): Promise<ParsedFileResult<AdCampa
     'persentase klik',
     'biaya',
     'omzet penjualan',
+    'penjualan langsung',
     'roas',
     'efektivitas iklan',
+    'efektifitas iklan',
     'cir',
     'acos',
   ];
@@ -1115,39 +1144,265 @@ export async function parseAdsFile(file: File): Promise<ParsedFileResult<AdCampa
   if (!bestTable || error) {
     return {
       data: null,
+      campaigns: [],
       warnings: [error || `File Iklan Shopee (${file.name}) tidak terbaca.`],
       missingColumns: ['Biaya Iklan', 'Omzet Penjualan Iklan', 'Jumlah Klik', 'Dilihat'],
     };
   }
 
   const headers = bestTable.headers;
-  const colImpr = findColumnKey(headers, ['dilihat', 'impresi', 'impressions', 'tampilan']);
-  const colClicks = findColumnKey(headers, ['jumlah klik', 'klik', 'clicks']);
+  const colOrder = findColumnKey(headers, ['urutan', 'no'], ['no']);
+  const colAdName = findColumnKey(headers, ['nama iklan', 'campaign name', 'nama kampanye', 'iklan']);
+  const colStatus = findColumnKey(headers, ['status iklan', 'status'], ['status']);
+  const colAdType = findColumnKey(headers, ['jenis iklan', 'tipe iklan', 'ad type']);
+  const colProdCode = findColumnKey(headers, ['kode produk', 'id produk', 'product id']);
+  const colBidding = findColumnKey(headers, ['mode bidding', 'bidding mode', 'strategi bidding']);
+  const colPlacement = findColumnKey(headers, ['penempatan iklan', 'penempatan', 'placement']);
+  const colStart = findColumnKey(headers, ['tanggal mulai', 'start date']);
+  const colEnd = findColumnKey(headers, ['tanggal selesai', 'end date']);
+
+  const colImpr = findColumnKey(headers, ['dilihat', 'impresi', 'impressions'], ['tampilan']);
+  const colClicks = findColumnKey(headers, ['jumlah klik', 'clicks'], ['klik']);
   const colCtr = findColumnKey(headers, ['persentase klik', 'ctr']);
-  const colSpend = findColumnKey(headers, ['biaya iklan', 'biaya', 'total biaya', 'pengeluaran', 'ad spend', 'expense']);
-  const colAdGmv = findColumnKey(headers, ['omzet penjualan', 'penjualan langsung', 'penjualan dari iklan', 'omzet iklan', 'gmv iklan', 'gmv']);
-  const colRoas = findColumnKey(headers, ['roas', 'efektivitas iklan']);
-  const colCir = findColumnKey(headers, ['cir', 'acos', 'persentase biaya']);
+  const colCartAdds = findColumnKey(headers, ['tambah ke keranjang', 'dimasukkan ke keranjang', 'cart adds']);
+  const colCartRate = findColumnKey(headers, ['persentase tambah ke keranjang', 'cart rate']);
+  const colConv = findColumnKey(headers, ['konversi', 'conversions'], ['konversi']);
+  const colDirectConv = findColumnKey(headers, ['konversi langsung', 'direct conversions']);
+  const colConvRate = findColumnKey(headers, ['tingkat konversi', 'conversion rate']);
+  const colDirectConvRate = findColumnKey(headers, ['tingkat konversi langsung', 'direct conversion rate']);
+  const colCostPerConv = findColumnKey(headers, ['biaya per konversi', 'cost per conversion']);
+  const colDirectCostPerConv = findColumnKey(headers, ['biaya per konversi langsung']);
+  const colUnitsSold = findColumnKey(headers, ['produk terjual', 'units sold', 'jumlah terjual']);
+  const colDirectUnitsSold = findColumnKey(headers, ['terjual langsung', 'direct units sold']);
+  const colAdGmv = findColumnKey(
+    headers,
+    ['omzet penjualan', 'penjualan dari iklan', 'omzet iklan', 'gmv iklan'],
+    ['gmv']
+  );
+  const colDirectGmv = findColumnKey(headers, ['penjualan langsung gmv langsung', 'penjualan langsung', 'gmv langsung']);
+  const colSpend = findColumnKey(
+    headers,
+    ['biaya iklan', 'total biaya', 'pengeluaran', 'ad spend', 'expense'],
+    ['biaya']
+  );
+  const colRoas = findColumnKey(headers, ['efektifitas iklan', 'efektivitas iklan', 'roas']);
+  const colDirectRoas = findColumnKey(headers, ['efektifitas langsung', 'efektivitas langsung', 'direct roas']);
+  const colCir = findColumnKey(
+    headers,
+    [
+      'persentase biaya iklan terhadap penjualan dari iklan acos',
+      'acos',
+      'cir',
+    ]
+  );
+  const colDirectCir = findColumnKey(
+    headers,
+    [
+      'persentase biaya iklan terhadap penjualan dari iklan langsung acos langsung',
+      'acos langsung',
+      'cir langsung',
+    ]
+  );
+  const colVoucherAmount = findColumnKey(headers, ['voucher amount', 'nilai voucher', 'jumlah voucher']);
+  const colVoucheredSales = findColumnKey(headers, ['vouchered sales', 'penjualan dengan voucher']);
 
   const missingColumns: string[] = [];
   if (!colSpend) missingColumns.push('Biaya Iklan');
   if (!colAdGmv) missingColumns.push('Omzet Penjualan Iklan');
 
   const summaryRow = bestTable.rawRows.find((r) => isSummaryTotalRow(Object.values(r)));
-  const rowsToUse = summaryRow
-    ? [summaryRow]
-    : bestTable.rawRows.filter((r) => !isSummaryTotalRow(Object.values(r)));
+  const detailRows = bestTable.rawRows.filter((r) => !isSummaryTotalRow(Object.values(r)));
+
+  const campaigns: AdCampaignItem[] = [];
+  let idx = 0;
+
+  for (const r of detailRows) {
+    idx += 1;
+    const name = cleanAdCellText(colAdName ? r[colAdName] : '');
+    const productCode = cleanAdCellText(colProdCode ? r[colProdCode] : '');
+    const status = cleanAdCellText(colStatus ? r[colStatus] : '') || 'Berjalan';
+    const adType = cleanAdCellText(colAdType ? r[colAdType] : '') || 'Iklan Produk';
+    const biddingMode = cleanAdCellText(colBidding ? r[colBidding] : '');
+    const placement = cleanAdCellText(colPlacement ? r[colPlacement] : '') || 'Semua Penempatan';
+
+    const impressions = colImpr ? Math.max(0, Math.round(parseIndoNumber(r[colImpr]))) : 0;
+    const clicks = colClicks ? Math.max(0, Math.round(parseIndoNumber(r[colClicks]))) : 0;
+    const adSpend = colSpend ? Math.max(0, Math.round(parseIndoNumber(r[colSpend]))) : 0;
+    const adGmv = colAdGmv ? Math.max(0, Math.round(parseIndoNumber(r[colAdGmv]))) : 0;
+    const directGmv = colDirectGmv ? Math.max(0, Math.round(parseIndoNumber(r[colDirectGmv]))) : 0;
+    const cartAdds = colCartAdds ? Math.max(0, Math.round(parseIndoNumber(r[colCartAdds]))) : 0;
+    const conversions = colConv ? Math.max(0, Math.round(parseIndoNumber(r[colConv]))) : 0;
+    const directConversions = colDirectConv ? Math.max(0, Math.round(parseIndoNumber(r[colDirectConv]))) : 0;
+    const unitsSold = colUnitsSold ? Math.max(0, Math.round(parseIndoNumber(r[colUnitsSold]))) : 0;
+    const directUnitsSold = colDirectUnitsSold ? Math.max(0, Math.round(parseIndoNumber(r[colDirectUnitsSold]))) : 0;
+    const voucherAmount = colVoucherAmount ? Math.max(0, Math.round(parseIndoNumber(r[colVoucherAmount]))) : 0;
+    const voucheredSales = colVoucheredSales ? Math.max(0, Math.round(parseIndoNumber(r[colVoucheredSales]))) : 0;
+
+    if (!name && impressions === 0 && clicks === 0 && adSpend === 0 && adGmv === 0) continue;
+
+    const ctr =
+      impressions > 0
+        ? Number(((clicks / impressions) * 100).toFixed(2))
+        : colCtr
+          ? parseIndoPercent(r[colCtr])
+          : 0;
+    const cartRate =
+      clicks > 0 && cartAdds > 0
+        ? Number(((cartAdds / clicks) * 100).toFixed(2))
+        : colCartRate
+          ? parseIndoPercent(r[colCartRate])
+          : 0;
+    const conversionRate =
+      clicks > 0 && conversions > 0
+        ? Number(((conversions / clicks) * 100).toFixed(2))
+        : colConvRate
+          ? parseIndoPercent(r[colConvRate])
+          : 0;
+    const directConversionRate =
+      clicks > 0 && directConversions > 0
+        ? Number(((directConversions / clicks) * 100).toFixed(2))
+        : colDirectConvRate
+          ? parseIndoPercent(r[colDirectConvRate])
+          : 0;
+    const costPerConversion =
+      conversions > 0
+        ? Number((adSpend / conversions).toFixed(2))
+        : colCostPerConv
+          ? Number(parseIndoNumber(r[colCostPerConv]).toFixed(2))
+          : 0;
+    const directCostPerConversion =
+      directConversions > 0
+        ? Number((adSpend / directConversions).toFixed(2))
+        : colDirectCostPerConv
+          ? Number(parseIndoNumber(r[colDirectCostPerConv]).toFixed(2))
+          : 0;
+    const roas =
+      adSpend > 0
+        ? Number((adGmv / adSpend).toFixed(2))
+        : colRoas
+          ? Number(parseIndoNumber(r[colRoas]).toFixed(2))
+          : 0;
+    const directRoas =
+      adSpend > 0
+        ? Number((directGmv / adSpend).toFixed(2))
+        : colDirectRoas
+          ? Number(parseIndoNumber(r[colDirectRoas]).toFixed(2))
+          : 0;
+    const acos =
+      adGmv > 0
+        ? Number(((adSpend / adGmv) * 100).toFixed(2))
+        : colCir
+          ? parseIndoPercent(r[colCir])
+          : 0;
+    const directAcos =
+      directGmv > 0
+        ? Number(((adSpend / directGmv) * 100).toFixed(2))
+        : colDirectCir
+          ? parseIndoPercent(r[colDirectCir])
+          : 0;
+
+    const lowerName = name.toLowerCase();
+    const lowerBidding = biddingMode.toLowerCase();
+    const isAutoStoreCampaign =
+      !productCode &&
+      (lowerName.includes('otomatis') ||
+        lowerBidding.includes('otomatis') ||
+        lowerName.includes('iklan toko'));
+
+    campaigns.push({
+      id: `${productCode || 'AUTO'}_${idx}`,
+      order: colOrder ? Math.round(parseIndoNumber(r[colOrder])) || idx : idx,
+      name: name || `Kampanye ${idx}`,
+      status,
+      adType: isAutoStoreCampaign && !cleanAdCellText(colAdType ? r[colAdType] : '') ? 'Iklan Produk Otomatis' : adType,
+      productCode,
+      biddingMode: biddingMode || adType,
+      placement,
+      startDate: cleanAdCellText(colStart ? r[colStart] : '') || undefined,
+      endDate: cleanAdCellText(colEnd ? r[colEnd] : '') || undefined,
+      impressions,
+      clicks,
+      ctr,
+      cartAdds,
+      cartRate,
+      conversions,
+      directConversions,
+      conversionRate,
+      directConversionRate,
+      costPerConversion,
+      directCostPerConversion,
+      unitsSold,
+      directUnitsSold,
+      adGmv,
+      directGmv,
+      adSpend,
+      roas,
+      directRoas,
+      acos,
+      directAcos,
+      voucherAmount,
+      voucheredSales,
+      isAutoStoreCampaign,
+    });
+  }
 
   let impressions = 0;
   let clicks = 0;
   let adSpend = 0;
   let adGmv = 0;
+  let directGmv = 0;
+  let cartAdds = 0;
+  let conversions = 0;
+  let directConversions = 0;
+  let unitsSold = 0;
+  let directUnitsSold = 0;
+  let voucherAmount = 0;
+  let voucheredSales = 0;
 
-  for (const r of rowsToUse) {
-    if (colImpr) impressions += Math.round(parseIndoNumber(r[colImpr]));
-    if (colClicks) clicks += Math.round(parseIndoNumber(r[colClicks]));
-    if (colSpend) adSpend += Math.round(parseIndoNumber(r[colSpend]));
-    if (colAdGmv) adGmv += Math.round(parseIndoNumber(r[colAdGmv]));
+  if (summaryRow) {
+    if (colImpr) impressions = Math.max(0, Math.round(parseIndoNumber(summaryRow[colImpr])));
+    if (colClicks) clicks = Math.max(0, Math.round(parseIndoNumber(summaryRow[colClicks])));
+    if (colSpend) adSpend = Math.max(0, Math.round(parseIndoNumber(summaryRow[colSpend])));
+    if (colAdGmv) adGmv = Math.max(0, Math.round(parseIndoNumber(summaryRow[colAdGmv])));
+    if (colDirectGmv) directGmv = Math.max(0, Math.round(parseIndoNumber(summaryRow[colDirectGmv])));
+    if (colCartAdds) cartAdds = Math.max(0, Math.round(parseIndoNumber(summaryRow[colCartAdds])));
+    if (colConv) conversions = Math.max(0, Math.round(parseIndoNumber(summaryRow[colConv])));
+    if (colDirectConv) directConversions = Math.max(0, Math.round(parseIndoNumber(summaryRow[colDirectConv])));
+    if (colUnitsSold) unitsSold = Math.max(0, Math.round(parseIndoNumber(summaryRow[colUnitsSold])));
+    if (colDirectUnitsSold) directUnitsSold = Math.max(0, Math.round(parseIndoNumber(summaryRow[colDirectUnitsSold])));
+    if (colVoucherAmount) voucherAmount = Math.max(0, Math.round(parseIndoNumber(summaryRow[colVoucherAmount])));
+    if (colVoucheredSales) voucheredSales = Math.max(0, Math.round(parseIndoNumber(summaryRow[colVoucheredSales])));
+  } else {
+    for (const c of campaigns) {
+      impressions += c.impressions;
+      clicks += c.clicks;
+      adSpend += c.adSpend;
+      adGmv += c.adGmv;
+      directGmv += c.directGmv;
+      cartAdds += c.cartAdds;
+      conversions += c.conversions;
+      directConversions += c.directConversions;
+      unitsSold += c.unitsSold;
+      directUnitsSold += c.directUnitsSold;
+      voucherAmount += c.voucherAmount;
+      voucheredSales += c.voucheredSales;
+    }
+  }
+
+  let autoAdSpend = 0;
+  let autoAdGmv = 0;
+  let manualAdSpend = 0;
+  let manualAdGmv = 0;
+  let activeCampaignCount = 0;
+  for (const c of campaigns) {
+    if (c.status.toLowerCase().includes('berjalan')) activeCampaignCount += 1;
+    if (c.isAutoStoreCampaign) {
+      autoAdSpend += c.adSpend;
+      autoAdGmv += c.adGmv;
+    } else {
+      manualAdSpend += c.adSpend;
+      manualAdGmv += c.adGmv;
+    }
   }
 
   const summaryCtr = summaryRow && colCtr ? parseIndoPercent(summaryRow[colCtr]) : 0;
@@ -1158,6 +1413,11 @@ export async function parseAdsFile(file: File): Promise<ParsedFileResult<AdCampa
   const roas = adSpend > 0 ? Number((adGmv / adSpend).toFixed(2)) : summaryRoas;
   const cir = adGmv > 0 ? Number(((adSpend / adGmv) * 100).toFixed(2)) : summaryCir;
   const cpc = clicks > 0 ? Math.round(adSpend / clicks) : 0;
+  const directRoas = adSpend > 0 ? Number((directGmv / adSpend).toFixed(2)) : 0;
+  const directCir = directGmv > 0 ? Number(((adSpend / directGmv) * 100).toFixed(2)) : 0;
+  const cartRate = clicks > 0 ? Number(((cartAdds / clicks) * 100).toFixed(2)) : 0;
+  const conversionRate = clicks > 0 ? Number(((conversions / clicks) * 100).toFixed(2)) : 0;
+  const costPerConversion = conversions > 0 ? Math.round(adSpend / conversions) : 0;
 
   const warnings: string[] = [];
   if (missingColumns.length > 0) {
@@ -1174,11 +1434,257 @@ export async function parseAdsFile(file: File): Promise<ParsedFileResult<AdCampa
       roas,
       cir,
       cpc,
+      directGmv,
+      directRoas,
+      directCir,
+      cartAdds,
+      cartRate,
+      conversions,
+      directConversions,
+      conversionRate,
+      costPerConversion,
+      unitsSold,
+      directUnitsSold,
+      voucherAmount,
+      voucheredSales,
+      autoAdSpend,
+      autoAdGmv,
+      manualAdSpend,
+      manualAdGmv,
+      campaignCount: campaigns.length,
+      activeCampaignCount,
     },
+    campaigns,
     warnings,
     missingColumns,
     detectedSheet: bestTable.sheetName,
-    rowCount: rowsToUse.length,
+    rowCount: campaigns.length || detailRows.length,
+  };
+}
+
+/**
+ * Match Shopee Ads campaigns (by Kode Produk first, then cleaned product title) onto ProductMonthlySale rows
+ */
+export function mergeAdsIntoProducts(
+  products: ProductMonthlySale[],
+  campaigns: AdCampaignItem[]
+): {
+  products: ProductMonthlySale[];
+  campaigns: AdCampaignItem[];
+  matchedCampaignCount: number;
+  matchedProductCount: number;
+} {
+  if (!campaigns || campaigns.length === 0) {
+    return {
+      products,
+      campaigns: campaigns || [],
+      matchedCampaignCount: 0,
+      matchedProductCount: 0,
+    };
+  }
+
+  // Clear previous ad fields before re-applying cleanly
+  const cleanProducts: ProductMonthlySale[] = products.map((p) => ({
+    ...p,
+    adSpendShare: 0,
+    adRevenue: 0,
+    roas: 0,
+    adImpressions: 0,
+    adClicks: 0,
+    adCtr: 0,
+    adCartAdds: 0,
+    adConversions: 0,
+    adConversionRate: 0,
+    adUnitsSold: 0,
+    adDirectGmv: 0,
+    adDirectRoas: 0,
+    adAcos: 0,
+    adCostPerConversion: 0,
+    adVoucherAmount: 0,
+    adVoucheredSales: 0,
+    adCampaignStatus: undefined,
+    adBiddingMode: undefined,
+  }));
+
+  // Index products by Kode Produk and normalized name
+  const codeToProdIdx = new Map<string, number>();
+  const nameToProdIdx = new Map<string, number>();
+  const productTokens = cleanProducts.map((p) => {
+    const code = (p.productCode || p.parentSku || '').trim();
+    if (code && /^\d{5,}$/.test(code)) {
+      codeToProdIdx.set(code, cleanProducts.indexOf(p));
+    }
+    const cleanPName = normalizeKeyToken(stripAdTitleSuffix(p.productName));
+    if (cleanPName) {
+      nameToProdIdx.set(cleanPName, cleanProducts.indexOf(p));
+    }
+    return new Set(
+      cleanPName.split(' ').filter((t) => t.length >= 2 && !SHOPEE_TITLE_STOPWORDS.has(t))
+    );
+  });
+
+  const prodAgg = new Map<number, AdCampaignItem[]>();
+  let matchedCampaignCount = 0;
+
+  const updatedCampaigns: AdCampaignItem[] = campaigns.map((c) => {
+    if (c.isAutoStoreCampaign) {
+      return {
+        ...c,
+        matchedProductSku: undefined,
+        matchedProductName: 'Semua Produk (Otomatis Toko)',
+      };
+    }
+
+    let matchedIdx: number | undefined;
+    const cCode = (c.productCode || '').trim();
+    if (cCode && codeToProdIdx.has(cCode)) {
+      matchedIdx = codeToProdIdx.get(cCode);
+    }
+
+    if (matchedIdx === undefined) {
+      const cleanAdName = normalizeKeyToken(stripAdTitleSuffix(c.name));
+      if (cleanAdName && nameToProdIdx.has(cleanAdName)) {
+        matchedIdx = nameToProdIdx.get(cleanAdName);
+      } else if (cleanAdName) {
+        const adTokens = new Set(
+          cleanAdName.split(' ').filter((t) => t.length >= 2 && !SHOPEE_TITLE_STOPWORDS.has(t))
+        );
+        if (adTokens.size > 0) {
+          let bestIdx = -1;
+          let bestScore = 0;
+          for (let i = 0; i < productTokens.length; i++) {
+            const pt = productTokens[i];
+            if (pt.size === 0) continue;
+            let hits = 0;
+            for (const t of adTokens) {
+              if (pt.has(t)) hits += 1;
+            }
+            const union = new Set([...adTokens, ...pt]).size;
+            const jaccard = union > 0 ? hits / union : 0;
+            const minSize = Math.min(adTokens.size, pt.size);
+            const containment = minSize > 0 ? hits / minSize : 0;
+            const score = Math.max(jaccard, hits >= 2 ? containment * 0.92 : 0);
+            if (score > bestScore && (jaccard >= 0.65 || (hits >= 2 && containment >= 0.85))) {
+              bestScore = score;
+              bestIdx = i;
+            }
+          }
+          if (bestIdx >= 0) matchedIdx = bestIdx;
+        }
+      }
+    }
+
+    if (matchedIdx !== undefined && cleanProducts[matchedIdx]) {
+      matchedCampaignCount += 1;
+      const arr = prodAgg.get(matchedIdx) || [];
+      arr.push(c);
+      prodAgg.set(matchedIdx, arr);
+      const p = cleanProducts[matchedIdx];
+      return {
+        ...c,
+        matchedProductSku: p.sku,
+        matchedProductName: p.productName,
+      };
+    }
+
+    return {
+      ...c,
+      matchedProductSku: undefined,
+      matchedProductName: undefined,
+    };
+  });
+
+  for (const [pIdx, list] of prodAgg.entries()) {
+    const p = cleanProducts[pIdx];
+    const adSpend = list.reduce((s, x) => s + x.adSpend, 0);
+    const adGmv = list.reduce((s, x) => s + x.adGmv, 0);
+    const directGmv = list.reduce((s, x) => s + x.directGmv, 0);
+    const impressions = list.reduce((s, x) => s + x.impressions, 0);
+    const clicks = list.reduce((s, x) => s + x.clicks, 0);
+    const cartAdds = list.reduce((s, x) => s + x.cartAdds, 0);
+    const conversions = list.reduce((s, x) => s + x.conversions, 0);
+    const unitsSold = list.reduce((s, x) => s + x.unitsSold, 0);
+    const voucherAmount = list.reduce((s, x) => s + x.voucherAmount, 0);
+    const voucheredSales = list.reduce((s, x) => s + x.voucheredSales, 0);
+
+    const activeCamp =
+      list.find((x) => x.status.toLowerCase().includes('berjalan')) || list[0];
+    const firstCode = list.find((x) => x.productCode)?.productCode;
+
+    p.productCode = p.productCode || firstCode;
+    p.adSpendShare = adSpend;
+    p.adRevenue = adGmv;
+    p.roas = adSpend > 0 ? Number((adGmv / adSpend).toFixed(2)) : 0;
+    p.adImpressions = impressions;
+    p.adClicks = clicks;
+    p.adCtr = impressions > 0 ? Number(((clicks / impressions) * 100).toFixed(2)) : 0;
+    p.adCartAdds = cartAdds;
+    p.adConversions = conversions;
+    p.adConversionRate = clicks > 0 ? Number(((conversions / clicks) * 100).toFixed(2)) : 0;
+    p.adUnitsSold = unitsSold;
+    p.adDirectGmv = directGmv;
+    p.adDirectRoas = adSpend > 0 ? Number((directGmv / adSpend).toFixed(2)) : 0;
+    p.adAcos = adGmv > 0 ? Number(((adSpend / adGmv) * 100).toFixed(2)) : 0;
+    p.adCostPerConversion = conversions > 0 ? Math.round(adSpend / conversions) : 0;
+    p.adVoucherAmount = voucherAmount;
+    p.adVoucheredSales = voucheredSales;
+    p.adCampaignStatus = activeCamp?.status;
+    p.adBiddingMode = activeCamp?.biddingMode;
+  }
+
+  return {
+    products: cleanProducts,
+    campaigns: updatedCampaigns,
+    matchedCampaignCount,
+    matchedProductCount: prodAgg.size,
+  };
+}
+
+export function attachAdsReportToPeriod(
+  period: MonthlyFinancialKPIs,
+  adsStats: AdCampaignStats,
+  campaigns: AdCampaignItem[]
+): MonthlyFinancialKPIs {
+  const merged = mergeAdsIntoProducts(period.products, campaigns);
+  const feeRate =
+    period.totalGmv > 0 && period.totalDeductions > 0
+      ? period.totalDeductions / period.totalGmv
+      : 0.165;
+
+  const updatedProducts: ProductMonthlySale[] = merged.products.map((prod) => {
+    const estFee =
+      prod.actualFeeTotal !== undefined && prod.actualFeeTotal > 0
+        ? prod.actualFeeTotal
+        : prod.estimatedShopeeFee !== undefined && prod.estimatedShopeeFee > 0
+          ? prod.estimatedShopeeFee
+          : Math.round(prod.gmv * feeRate);
+    const adSpendShare = prod.adSpendShare || 0;
+    const netMarginEstimate = Math.round(prod.gmv - estFee - prod.totalHpp - adSpendShare);
+    const marginPercent = prod.gmv > 0 ? (netMarginEstimate / prod.gmv) * 100 : 0;
+    return {
+      ...prod,
+      netMarginEstimate,
+      marginPercent,
+    };
+  });
+
+  const netIncome = period.incomeBreakdown.netDisbursedIncome || period.netIncome;
+  const totalGmv = period.incomeBreakdown.totalGrossGmv || period.totalGmv;
+  const adSpend = adsStats.adSpend;
+  const netProfit = netIncome - period.totalCogs - adSpend;
+  const profitMargin = totalGmv > 0 ? (netProfit / totalGmv) * 100 : 0;
+  const roas = adSpend > 0 ? adsStats.adGmv / adSpend : adsStats.roas;
+
+  return {
+    ...period,
+    adSpend,
+    netProfit,
+    roas: Number(roas.toFixed(2)),
+    profitMargin: Number(profitMargin.toFixed(2)),
+    ads: adsStats,
+    adCampaigns: merged.campaigns,
+    products: updatedProducts,
+    updatedAt: new Date().toISOString(),
   };
 }
 
@@ -1273,10 +1779,1069 @@ export async function parseMasterPriceFile(file: File): Promise<ParsedFileResult
   };
 }
 
+export interface ParseIncomeOptions {
+  includeAutoAdTopupInDeductions?: boolean;
+}
+
+export interface ParsedIncomeSheetResult {
+  sheetName: string;
+  sellerUsername?: string;
+  periodStart?: string;
+  periodEnd?: string;
+  detectedPeriodId?: string;
+  hasBlock1Summary: boolean;
+  hasBlock2Adjustments: boolean;
+  hasBlock5Detail: boolean;
+  totalPendapatan: number;
+  hargaAsliProduk: number;
+  refundAmount: number;
+  totalPengeluaranRaw: number;
+  rawDisbursedIncome: number;
+  shippingFeeNet: number;
+  buyerPaidShipping: number;
+  orderLevelShippingCost: number;
+  shopeeShippingSubsidy: number;
+  returnShippingFee: number;
+  platformTotal: number;
+  platformAdminFee: number;
+  platformProcessFee: number;
+  freeShippingXtraTotal: number;
+  freeShippingXtraSubSum: number;
+  serviceTotal: number;
+  transactionFee: number;
+  promoXtraFee: number;
+  campaignFee: number;
+  amsCommission: number;
+  autoAdTopup: number;
+  biayaPromosiTotal: number;
+  voucherSubsidiTotal: number;
+  sellerVoucher: number;
+  sellerCashback: number;
+  shopeeDiscount: number;
+  biayaLainnyaTotal: number;
+  pajakTotal: number;
+  pph22: number;
+  adjustmentSummaryTotal: number | null;
+  adjustments: IncomeAdjustmentItem[];
+  orderCount: number;
+  skuRowCount: number;
+  orderGrossGmv: number;
+  orderNetDisbursed: number;
+  orderAdminFee: number;
+  orderProcessFee: number;
+  orderFreeShippingXtra: number;
+  orderServiceFee: number;
+  orderCampaignFee: number;
+  orderAmsCommission: number;
+  orderAutoAdTopup: number;
+  orderPph22: number;
+  orderReturnShippingFee: number;
+  orderVoucher: number;
+  orderCashback: number;
+  paymentMethodBreakdown: IncomePaymentMethodStat[];
+  courierBreakdown: IncomeCourierStat[];
+  skuFees: IncomeSkuAggregate[];
+}
+
+function isStrictNumericCell(val: unknown): boolean {
+  if (typeof val === 'number') return Number.isFinite(val);
+  if (val === null || val === undefined) return false;
+  const s = String(val).trim();
+  if (!s || s === '-' || s === '--' || s === '---') return false;
+  if (/^\d{4}[-/]\d{1,2}[-/]\d{1,2}/.test(s)) return false;
+  if (/^\d{1,2}[-/]\d{1,2}[-/]\d{4}/.test(s)) return false;
+  const cleaned = s.replace(/rp\.?|idr|\s+/gi, '');
+  if (!/\d/.test(cleaned)) return false;
+  return /^[+-]?\(?[+-]?[\d.,]+\)?%?$/.test(cleaned);
+}
+
+function normalizeIncomeDateCell(val: unknown): string {
+  if (typeof val === 'number' && val > 25000 && val < 90000) {
+    const parsed = XLSX.SSF.parse_date_code(val);
+    if (parsed && parsed.y && parsed.m && parsed.d) {
+      return `${parsed.y}-${String(parsed.m).padStart(2, '0')}-${String(parsed.d).padStart(2, '0')}`;
+    }
+  }
+  const s = String(val ?? '').trim();
+  if (!s || s === '-') return '';
+  const iso = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+  if (iso) {
+    return `${iso[1]}-${iso[2].padStart(2, '0')}-${iso[3].padStart(2, '0')}`;
+  }
+  const dmy = s.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})/);
+  if (dmy) {
+    return `${dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}`;
+  }
+  return s;
+}
+
+function cleanIncomeCellText(val: unknown): string {
+  const s = String(val ?? '').replace(/\s+/g, ' ').trim();
+  if (!s || s === '-' || s === '--' || s === '---') return '';
+  return s;
+}
+
+function normalizeIncomeText(val: unknown): string {
+  return String(val ?? '')
+    .toLowerCase()
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/[()[\]:/\\._-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function getLabelAndRightValue(row: unknown[]): {
+  labelCol: number;
+  labelRaw: string;
+  labelNorm: string;
+  firstTextRight: string;
+  firstNumericRight: number | null;
+} {
+  let labelCol = -1;
+  let labelRaw = '';
+  for (let c = 0; c < row.length; c++) {
+    const s = String(row[c] ?? '').replace(/\s+/g, ' ').trim();
+    if (!s || s === '-' || s === '--' || s === 'Rp' || s === 'rp') continue;
+    if (isStrictNumericCell(row[c])) continue;
+    labelCol = c;
+    labelRaw = s;
+    break;
+  }
+  if (labelCol === -1) {
+    return { labelCol: -1, labelRaw: '', labelNorm: '', firstTextRight: '', firstNumericRight: null };
+  }
+
+  let firstTextRight = '';
+  let firstNumericRight: number | null = null;
+  for (let c = labelCol + 1; c < row.length; c++) {
+    const raw = row[c];
+    const s = String(raw ?? '').trim();
+    if (!firstTextRight && s && s !== '-' && s !== '--') {
+      firstTextRight = s;
+    }
+    if (firstNumericRight === null && isStrictNumericCell(raw)) {
+      firstNumericRight = parseIndoNumber(raw);
+    }
+    if (firstTextRight && firstNumericRight !== null) break;
+  }
+
+  return {
+    labelCol,
+    labelRaw,
+    labelNorm: normalizeIncomeText(labelRaw),
+    firstTextRight,
+    firstNumericRight,
+  };
+}
+
 /**
- * 5. Parser for Income.sudah dilepas.xlsx
+ * Parse a single worksheet (XLSX WorkSheet or 2D matrix) from Shopee Seller Centre
+ * "Laporan Penghasilan" export (supports stacked 5-block sheets or multi-sheet workbooks).
  */
-export async function parseIncomeFile(file: File): Promise<ParsedFileResult<IncomeBreakdown>> {
+export function parseIncomeSheet(
+  sheetOrMatrix: XLSX.WorkSheet | unknown[][],
+  sheetName = 'Sheet1'
+): ParsedIncomeSheetResult {
+  const matrix: unknown[][] = Array.isArray(sheetOrMatrix)
+    ? sheetOrMatrix
+    : XLSX.utils.sheet_to_json<unknown[]>(sheetOrMatrix, {
+        header: 1,
+        defval: '',
+        raw: true,
+      });
+
+  const res: ParsedIncomeSheetResult = {
+    sheetName,
+    hasBlock1Summary: false,
+    hasBlock2Adjustments: false,
+    hasBlock5Detail: false,
+    totalPendapatan: 0,
+    hargaAsliProduk: 0,
+    refundAmount: 0,
+    totalPengeluaranRaw: 0,
+    rawDisbursedIncome: 0,
+    shippingFeeNet: 0,
+    buyerPaidShipping: 0,
+    orderLevelShippingCost: 0,
+    shopeeShippingSubsidy: 0,
+    returnShippingFee: 0,
+    platformTotal: 0,
+    platformAdminFee: 0,
+    platformProcessFee: 0,
+    freeShippingXtraTotal: 0,
+    freeShippingXtraSubSum: 0,
+    serviceTotal: 0,
+    transactionFee: 0,
+    promoXtraFee: 0,
+    campaignFee: 0,
+    amsCommission: 0,
+    autoAdTopup: 0,
+    biayaPromosiTotal: 0,
+    voucherSubsidiTotal: 0,
+    sellerVoucher: 0,
+    sellerCashback: 0,
+    shopeeDiscount: 0,
+    biayaLainnyaTotal: 0,
+    pajakTotal: 0,
+    pph22: 0,
+    adjustmentSummaryTotal: null,
+    adjustments: [],
+    orderCount: 0,
+    skuRowCount: 0,
+    orderGrossGmv: 0,
+    orderNetDisbursed: 0,
+    orderAdminFee: 0,
+    orderProcessFee: 0,
+    orderFreeShippingXtra: 0,
+    orderServiceFee: 0,
+    orderCampaignFee: 0,
+    orderAmsCommission: 0,
+    orderAutoAdTopup: 0,
+    orderPph22: 0,
+    orderReturnShippingFee: 0,
+    orderVoucher: 0,
+    orderCashback: 0,
+    paymentMethodBreakdown: [],
+    courierBreakdown: [],
+    skuFees: [],
+  };
+
+  if (!matrix || matrix.length === 0) return res;
+
+  let block1Stopped = false;
+  let inAdjustmentSection = false;
+  let adjHeaderMap: {
+    noCol: number;
+    dateCol: number;
+    typeCol: number;
+    reasonCol: number;
+    amountCol: number;
+    orderCol: number;
+    releaseCol: number;
+  } | null = null;
+
+  let block5HeaderIdx = -1;
+  let block5HeadersNorm: string[] = [];
+
+  for (let r = 0; r < matrix.length; r++) {
+    const row = matrix[r] || [];
+    const normCells = row.map(normalizeIncomeText);
+
+    // Check for Block 5 header first: must contain BOTH "lihat berdasarkan", "no pesanan", and "nama produk"
+    const hasViewBy = normCells.some((c) => c === 'lihat berdasarkan');
+    const hasOrderNo = normCells.some((c) => c === 'no pesanan');
+    const hasProdName = normCells.some((c) => c === 'nama produk');
+    if (hasViewBy && hasOrderNo && hasProdName) {
+      block1Stopped = true;
+      inAdjustmentSection = false;
+      adjHeaderMap = null;
+      block5HeaderIdx = r;
+      block5HeadersNorm = normCells;
+      break; // Parse Block 5 cleanly in dedicated loop below
+    }
+
+    // Check for Block 3 & 4 headers -> skip and stop Block 1
+    const isBlock3Header =
+      normCells.some((c) => c.includes('estimasi ongkos kirim')) &&
+      normCells.some((c) => c.includes('ongkos kirim yang dibayarkan ke jasa kirim'));
+    const isBlock4Header =
+      !hasViewBy &&
+      normCells.some((c) => c === 'no pesanan') &&
+      normCells.some((c) => c === 'biaya platform') &&
+      normCells.some((c) => c.includes('biaya gratis ongkir xtra'));
+
+    if (isBlock3Header || isBlock4Header) {
+      block1Stopped = true;
+      inAdjustmentSection = false;
+      adjHeaderMap = null;
+      continue;
+    }
+
+    // Check Block 2 adjustment table header
+    const hasAdjDate = normCells.some((c) => c.includes('tanggal penyesuaian dibuat'));
+    const hasAdjAmount = normCells.some((c) => c === 'biaya penyesuaian');
+    if (hasAdjDate && hasAdjAmount) {
+      block1Stopped = true;
+      inAdjustmentSection = true;
+      res.hasBlock2Adjustments = true;
+      adjHeaderMap = {
+        noCol: normCells.findIndex((c) => c === 'no'),
+        dateCol: normCells.findIndex((c) => c.includes('tanggal penyesuaian dibuat')),
+        typeCol: normCells.findIndex((c) => c.includes('tipe penyesuaian')),
+        reasonCol: normCells.findIndex((c) => c.includes('alasan penyesuaian')),
+        amountCol: normCells.findIndex((c) => c === 'biaya penyesuaian'),
+        orderCol: normCells.findIndex((c) => c.includes('no pesanan terhubung')),
+        releaseCol: normCells.findIndex((c) => c.includes('tanggal dana dilepaskan')),
+      };
+      continue;
+    }
+
+    // Read Block 2 adjustment transaction rows
+    if (adjHeaderMap) {
+      const nonEmpty = row.some((cell) => String(cell ?? '').trim() !== '');
+      if (!nonEmpty) {
+        adjHeaderMap = null;
+        continue;
+      }
+      const rawDate = adjHeaderMap.dateCol >= 0 ? normalizeIncomeDateCell(row[adjHeaderMap.dateCol]) : '';
+      const rawType = adjHeaderMap.typeCol >= 0 ? cleanIncomeCellText(row[adjHeaderMap.typeCol]) : '';
+      const rawAmount = adjHeaderMap.amountCol >= 0 ? parseIndoNumber(row[adjHeaderMap.amountCol]) : 0;
+      const rawOrder = adjHeaderMap.orderCol >= 0 ? cleanIncomeCellText(row[adjHeaderMap.orderCol]) : '';
+
+      if (!rawDate && !rawType && !rawOrder && rawAmount === 0) {
+        adjHeaderMap = null;
+        continue;
+      }
+      if (isSummaryTotalRow(row)) {
+        adjHeaderMap = null;
+        continue;
+      }
+
+      res.adjustments.push({
+        no: adjHeaderMap.noCol >= 0 ? Math.round(parseIndoNumber(row[adjHeaderMap.noCol])) || undefined : undefined,
+        date: rawDate,
+        type: rawType || 'Penyesuaian',
+        reason: adjHeaderMap.reasonCol >= 0 ? cleanIncomeCellText(row[adjHeaderMap.reasonCol]) || undefined : undefined,
+        amount: Math.round(rawAmount),
+        orderNo: rawOrder,
+        releaseDate: adjHeaderMap.releaseCol >= 0 ? normalizeIncomeDateCell(row[adjHeaderMap.releaseCol]) || undefined : undefined,
+      });
+      continue;
+    }
+
+    const { labelRaw, labelNorm, firstTextRight, firstNumericRight } = getLabelAndRightValue(row);
+    if (!labelNorm) continue;
+
+    // Stop Block 1 rules
+    if (
+      labelRaw.toLowerCase().startsWith('catatan:') ||
+      labelNorm.startsWith('catatan') ||
+      labelNorm.includes('ringkasan biaya penyesuaian') ||
+      labelNorm.includes('rincian transaksi penyesuaian')
+    ) {
+      block1Stopped = true;
+      if (labelNorm.includes('penyesuaian')) {
+        inAdjustmentSection = true;
+        res.hasBlock2Adjustments = true;
+      }
+      continue;
+    }
+
+    // Block 2 summary lines (can appear right after Ringkasan Biaya Penyesuaian)
+    if (inAdjustmentSection) {
+      if (labelNorm === 'total penyesuaian' && firstNumericRight !== null) {
+        res.adjustmentSummaryTotal = Math.round(firstNumericRight);
+        res.hasBlock2Adjustments = true;
+      }
+      continue;
+    }
+
+    // Metadata extraction (Rincian Laporan)
+    if (labelNorm === 'username penjual' || labelNorm === 'username') {
+      if (firstTextRight) res.sellerUsername = firstTextRight;
+      continue;
+    }
+    if (labelNorm === 'dari' || labelNorm === 'tanggal mulai') {
+      const startDate = normalizeIncomeDateCell(row.find((c, idx) => idx > 0 && String(c ?? '').trim() !== ''));
+      if (startDate) {
+        res.periodStart = startDate;
+        const ymMatch = startDate.match(/^(\d{4})-(\d{2})/);
+        if (ymMatch) res.detectedPeriodId = `${ymMatch[1]}-${ymMatch[2]}`;
+      }
+      continue;
+    }
+    if (labelNorm === 'ke' || labelNorm === 'sampai' || labelNorm === 'tanggal akhir') {
+      const endDate = normalizeIncomeDateCell(row.find((c, idx) => idx > 0 && String(c ?? '').trim() !== ''));
+      if (endDate) {
+        res.periodEnd = endDate;
+        if (!res.detectedPeriodId) {
+          const ymMatch = endDate.match(/^(\d{4})-(\d{2})/);
+          if (ymMatch) res.detectedPeriodId = `${ymMatch[1]}-${ymMatch[2]}`;
+        }
+      }
+      continue;
+    }
+
+    if (block1Stopped || firstNumericRight === null) continue;
+    const numVal = Math.round(firstNumericRight);
+
+    // Block 1 vertical summary rows (variable value column: first valid numeric cell to right of label)
+    if (labelNorm === '1 total pendapatan' || labelNorm === 'total pendapatan') {
+      res.totalPendapatan = numVal;
+      res.hasBlock1Summary = true;
+    } else if (labelNorm === 'harga asli produk') {
+      res.hargaAsliProduk = numVal;
+      res.hasBlock1Summary = true;
+    } else if (labelNorm === 'jumlah pengembalian dana ke pembeli') {
+      res.refundAmount = Math.abs(numVal);
+      res.hasBlock1Summary = true;
+    } else if (labelNorm === 'voucher subsidi' || labelNorm === 'voucher dan subsidi') {
+      res.voucherSubsidiTotal = Math.abs(numVal);
+      res.hasBlock1Summary = true;
+    } else if (
+      labelNorm === 'voucher disponsor oleh penjual' ||
+      labelNorm === 'voucher co fund disponsor oleh penjual'
+    ) {
+      res.sellerVoucher += Math.abs(numVal);
+      res.hasBlock1Summary = true;
+    } else if (
+      labelNorm === 'cashback koin disponsori penjual' ||
+      labelNorm === 'cashback koin co fund disponsori penjual'
+    ) {
+      res.sellerCashback += Math.abs(numVal);
+      res.hasBlock1Summary = true;
+    } else if (labelNorm === 'diskon produk dari shopee') {
+      res.shopeeDiscount = Math.abs(numVal);
+      res.hasBlock1Summary = true;
+    } else if (labelNorm === '2 total pengeluaran' || labelNorm === 'total pengeluaran') {
+      res.totalPengeluaranRaw = Math.abs(numVal);
+      res.hasBlock1Summary = true;
+    } else if (labelNorm === 'total biaya pengiriman') {
+      res.shippingFeeNet = numVal < 0 ? Math.abs(numVal) : 0;
+      res.hasBlock1Summary = true;
+    } else if (labelNorm === 'ongkir dibayar pembeli') {
+      res.buyerPaidShipping = Math.max(0, numVal);
+      res.hasBlock1Summary = true;
+    } else if (labelNorm.includes('ongkir yang diteruskan oleh shopee ke jasa kirim')) {
+      res.orderLevelShippingCost = Math.abs(numVal);
+      res.hasBlock1Summary = true;
+    } else if (labelNorm === 'gratis ongkir dari shopee') {
+      res.shopeeShippingSubsidy = Math.max(0, numVal);
+      res.hasBlock1Summary = true;
+    } else if (labelNorm === 'ongkos kirim pengembalian barang') {
+      res.returnShippingFee = Math.abs(numVal);
+      res.hasBlock1Summary = true;
+    } else if (labelNorm === 'biaya platform') {
+      res.platformTotal = Math.abs(numVal);
+      res.hasBlock1Summary = true;
+    } else if (labelNorm === 'biaya administrasi') {
+      res.platformAdminFee = Math.abs(numVal);
+      res.hasBlock1Summary = true;
+    } else if (labelNorm === 'biaya proses pesanan') {
+      res.platformProcessFee = Math.abs(numVal);
+      res.hasBlock1Summary = true;
+    } else if (labelNorm === 'biaya gratis ongkir xtra') {
+      res.freeShippingXtraTotal = Math.abs(numVal);
+      res.hasBlock1Summary = true;
+    } else if (labelNorm.startsWith('biaya gratis ongkir xtra')) {
+      res.freeShippingXtraSubSum += Math.abs(numVal);
+      res.hasBlock1Summary = true;
+    } else if (labelNorm === 'biaya layanan') {
+      res.serviceTotal = Math.abs(numVal);
+      res.hasBlock1Summary = true;
+    } else if (labelNorm === 'biaya transaksi') {
+      res.transactionFee = Math.abs(numVal);
+      res.hasBlock1Summary = true;
+    } else if (labelNorm === 'biaya layanan promo xtra') {
+      res.promoXtraFee = Math.abs(numVal);
+      res.hasBlock1Summary = true;
+    } else if (labelNorm === 'biaya promosi') {
+      res.biayaPromosiTotal = Math.abs(numVal);
+      res.hasBlock1Summary = true;
+    } else if (labelNorm === 'biaya kampanye') {
+      res.campaignFee = Math.abs(numVal);
+      res.hasBlock1Summary = true;
+    } else if (labelNorm === 'biaya komisi ams') {
+      res.amsCommission = Math.abs(numVal);
+      res.hasBlock1Summary = true;
+    } else if (labelNorm.includes('biaya isi saldo otomatis')) {
+      res.autoAdTopup = Math.abs(numVal);
+      res.hasBlock1Summary = true;
+    } else if (labelNorm === 'biaya lainnya') {
+      res.biayaLainnyaTotal = Math.abs(numVal);
+      res.hasBlock1Summary = true;
+    } else if (labelNorm === 'pajak') {
+      res.pajakTotal = Math.abs(numVal);
+      res.hasBlock1Summary = true;
+    } else if (labelNorm === 'pph 22') {
+      res.pph22 = Math.abs(numVal);
+      res.hasBlock1Summary = true;
+    } else if (labelNorm === '3 total yang dilepas' || labelNorm === 'total yang dilepas') {
+      res.rawDisbursedIncome = numVal;
+      res.hasBlock1Summary = true;
+    }
+  }
+
+  // Block 5: 54-column Detail Table (Order vs Sku)
+  if (block5HeaderIdx >= 0) {
+    res.hasBlock5Detail = true;
+    const findExactOrPartial = (exact: string[], partial: string[] = []): number => {
+      for (const e of exact) {
+        const idx = block5HeadersNorm.findIndex((h) => h === e);
+        if (idx >= 0) return idx;
+      }
+      for (const p of partial) {
+        const idx = block5HeadersNorm.findIndex((h) => h.includes(p));
+        if (idx >= 0) return idx;
+      }
+      return -1;
+    };
+
+    const colViewBy = findExactOrPartial(['lihat berdasarkan']);
+    const colOrderNo = findExactOrPartial(['no pesanan']);
+    const colProdId = findExactOrPartial(['id produk']);
+    const colProdName = findExactOrPartial(['nama produk']);
+    const colTotalIncome = findExactOrPartial(['total penghasilan']);
+    const colPrice = findExactOrPartial(['harga produk']);
+    const colRefund = findExactOrPartial(['jumlah pengembalian dana ke pembeli']);
+    const colShipPaidCourier = findExactOrPartial(['ongkos kirim yang dibayarkan ke jasa kirim']);
+    const colFreeShipShopee = findExactOrPartial(['gratis ongkir dari shopee']);
+    const colReturnShip = findExactOrPartial(['ongkos kirim pengembalian barang']);
+    const colVoucherSeller = findExactOrPartial(['voucher disponsor oleh penjual']);
+    const colCashbackSeller = findExactOrPartial(['cashback koin disponsori penjual']);
+    const colVoucherCofund = findExactOrPartial(['voucher co fund disponsor oleh penjual']);
+    const colCashbackCofund = findExactOrPartial(['cashback koin co fund disponsori penjual']);
+    const colAdminFee = findExactOrPartial(['biaya administrasi']);
+    const colProcessFee = findExactOrPartial(['biaya proses pesanan']);
+    const colTransFee = findExactOrPartial(['biaya transaksi']);
+    const colPromoXtra = findExactOrPartial(['biaya layanan promo xtra']);
+    const colCampaignFee = findExactOrPartial(['biaya kampanye']);
+    const colAmsFee = findExactOrPartial(['biaya komisi ams']);
+    const colAutoAdTopup = findExactOrPartial(['biaya isi saldo otomatis dari penghasilan'], ['isi saldo otomatis']);
+    const colPph22 = findExactOrPartial(['pph 22']);
+    const colBuyerPaidTotal = findExactOrPartial(['jumlah dibayar pembeli']);
+    const colPayMethod = findExactOrPartial(['metode pembayaran pembeli']);
+    const colCourierService = findExactOrPartial(['jasa kirim']);
+    const colCourierName = findExactOrPartial(['nama kurir']);
+
+    const freeShipXtraCols: number[] = [];
+    block5HeadersNorm.forEach((h, idx) => {
+      if (h.startsWith('biaya gratis ongkir xtra')) {
+        freeShipXtraCols.push(idx);
+      }
+    });
+
+    const payMap = new Map<string, IncomePaymentMethodStat>();
+    const courierMap = new Map<string, IncomeCourierStat>();
+    const skuMap = new Map<string, IncomeSkuAggregate>();
+
+    const cellNum = (row: unknown[], idx: number): number => {
+      if (idx < 0 || idx >= row.length) return 0;
+      const v = row[idx];
+      if (v === '-' || v === '--' || v === '' || v === null || v === undefined) return 0;
+      return Math.round(parseIndoNumber(v));
+    };
+
+    let consecutiveEmpty = 0;
+    for (let r = block5HeaderIdx + 1; r < matrix.length; r++) {
+      const row = matrix[r] || [];
+      const hasAnyContent = row.some((c) => String(c ?? '').trim() !== '');
+      if (!hasAnyContent) {
+        consecutiveEmpty++;
+        if (consecutiveEmpty >= 2) break;
+        continue;
+      }
+      consecutiveEmpty = 0;
+
+      const firstCell = String(row[0] ?? '').trim().toLowerCase();
+      if (firstCell.startsWith('catatan:') || isSummaryTotalRow(row)) break;
+
+      const viewBy = colViewBy >= 0 ? String(row[colViewBy] ?? '').trim().toLowerCase() : '';
+      const orderNo = colOrderNo >= 0 ? cleanIncomeCellText(row[colOrderNo]) : '';
+      if (!viewBy && !orderNo) break;
+
+      const priceVal = cellNum(row, colPrice);
+      const totalIncomeVal = cellNum(row, colTotalIncome);
+      const refundVal = Math.abs(cellNum(row, colRefund));
+      const adminVal = Math.abs(cellNum(row, colAdminFee));
+      const processVal = Math.abs(cellNum(row, colProcessFee));
+      const freeShipXtraVal = freeShipXtraCols.reduce((s, cIdx) => s + Math.abs(cellNum(row, cIdx)), 0);
+      const transVal = Math.abs(cellNum(row, colTransFee));
+      const promoXtraVal = Math.abs(cellNum(row, colPromoXtra));
+      const serviceVal = transVal + promoXtraVal;
+      const campaignVal = Math.abs(cellNum(row, colCampaignFee));
+      const amsVal = Math.abs(cellNum(row, colAmsFee));
+      const autoAdVal = Math.abs(cellNum(row, colAutoAdTopup));
+      const pph22Val = Math.abs(cellNum(row, colPph22));
+      const returnShipVal = Math.abs(cellNum(row, colReturnShip));
+      const voucherVal =
+        Math.abs(cellNum(row, colVoucherSeller)) + Math.abs(cellNum(row, colVoucherCofund));
+      const cashbackVal =
+        Math.abs(cellNum(row, colCashbackSeller)) + Math.abs(cellNum(row, colCashbackCofund));
+
+      if (viewBy === 'order') {
+        res.orderCount += 1;
+        res.orderGrossGmv += priceVal;
+        res.orderNetDisbursed += totalIncomeVal;
+        res.orderAdminFee += adminVal;
+        res.orderProcessFee += processVal;
+        res.orderFreeShippingXtra += freeShipXtraVal;
+        res.orderServiceFee += serviceVal;
+        res.orderCampaignFee += campaignVal;
+        res.orderAmsCommission += amsVal;
+        res.orderAutoAdTopup += autoAdVal;
+        res.orderPph22 += pph22Val;
+        res.orderReturnShippingFee += returnShipVal;
+        res.orderVoucher += voucherVal;
+        res.orderCashback += cashbackVal;
+
+        const method =
+          (colPayMethod >= 0 ? cleanIncomeCellText(row[colPayMethod]) : '') || 'Lainnya';
+        const buyerPaid = cellNum(row, colBuyerPaidTotal);
+        const payStat = payMap.get(method) || {
+          method,
+          orderCount: 0,
+          grossProductValue: 0,
+          buyerPaidTotal: 0,
+          netIncome: 0,
+        };
+        payStat.orderCount += 1;
+        payStat.grossProductValue += priceVal;
+        payStat.buyerPaidTotal += buyerPaid;
+        payStat.netIncome += totalIncomeVal;
+        payMap.set(method, payStat);
+
+        const courier =
+          (colCourierName >= 0 ? cleanIncomeCellText(row[colCourierName]) : '') ||
+          (colCourierService >= 0 ? cleanIncomeCellText(row[colCourierService]) : '') ||
+          'Lainnya';
+        const shipCost = Math.abs(cellNum(row, colShipPaidCourier));
+        const shipSubsidy = Math.max(0, cellNum(row, colFreeShipShopee));
+        const cStat = courierMap.get(courier) || {
+          courier,
+          orderCount: 0,
+          shippingCost: 0,
+          shopeeShippingSubsidy: 0,
+        };
+        cStat.orderCount += 1;
+        cStat.shippingCost += shipCost;
+        cStat.shopeeShippingSubsidy += shipSubsidy;
+        courierMap.set(courier, cStat);
+      } else if (viewBy === 'sku') {
+        const rawProdId = colProdId >= 0 ? cleanIncomeCellText(row[colProdId]) : '';
+        const rawProdName = colProdName >= 0 ? cleanIncomeCellText(row[colProdName]) : '';
+        if (!rawProdId && !rawProdName) continue;
+
+        res.skuRowCount += 1;
+        const aggKey = rawProdId || `NAME::${normalizeKeyToken(rawProdName)}`;
+        const rowActualFee =
+          adminVal +
+          processVal +
+          freeShipXtraVal +
+          serviceVal +
+          campaignVal +
+          amsVal +
+          pph22Val +
+          returnShipVal +
+          voucherVal +
+          cashbackVal;
+
+        const existing = skuMap.get(aggKey);
+        if (existing) {
+          existing.skuRowCount += 1;
+          existing.grossProductValue += priceVal;
+          existing.netIncome += totalIncomeVal;
+          existing.refundAmount += refundVal;
+          existing.adminFee += adminVal;
+          existing.processFee += processVal;
+          existing.freeShippingXtra += freeShipXtraVal;
+          existing.transactionFee += transVal;
+          existing.servicePromoXtraFee += promoXtraVal;
+          existing.serviceFee += serviceVal;
+          existing.campaignFee += campaignVal;
+          existing.amsCommission += amsVal;
+          existing.taxPph22 += pph22Val;
+          existing.returnShippingFee += returnShipVal;
+          existing.sellerVoucher += voucherVal;
+          existing.sellerCashback += cashbackVal;
+          existing.actualFeeTotal += rowActualFee;
+          if (!existing.productName && rawProdName) existing.productName = rawProdName;
+        } else {
+          skuMap.set(aggKey, {
+            productId: rawProdId || aggKey,
+            productName: rawProdName || rawProdId,
+            skuRowCount: 1,
+            grossProductValue: priceVal,
+            netIncome: totalIncomeVal,
+            refundAmount: refundVal,
+            adminFee: adminVal,
+            processFee: processVal,
+            freeShippingXtra: freeShipXtraVal,
+            transactionFee: transVal,
+            servicePromoXtraFee: promoXtraVal,
+            serviceFee: serviceVal,
+            campaignFee: campaignVal,
+            amsCommission: amsVal,
+            taxPph22: pph22Val,
+            returnShippingFee: returnShipVal,
+            sellerVoucher: voucherVal,
+            sellerCashback: cashbackVal,
+            actualFeeTotal: rowActualFee,
+          });
+        }
+      }
+    }
+
+    res.paymentMethodBreakdown = Array.from(payMap.values()).sort(
+      (a, b) => b.orderCount - a.orderCount
+    );
+    res.courierBreakdown = Array.from(courierMap.values()).sort(
+      (a, b) => b.orderCount - a.orderCount
+    );
+    res.skuFees = Array.from(skuMap.values()).sort(
+      (a, b) => b.grossProductValue - a.grossProductValue
+    );
+  }
+
+  return res;
+}
+
+/**
+ * Merge parsed results from one or more worksheets of a Shopee Laporan Penghasilan export
+ * into a unified IncomeBreakdown (with Block 1 / 2 / 5 cleanly separated and anti-double-counting enforced).
+ */
+export function mergeParsedIncomeSheets(
+  sheetResults: ParsedIncomeSheetResult[],
+  options?: ParseIncomeOptions
+): IncomeBreakdown {
+  const includeAutoAdTopup = Boolean(options?.includeAutoAdTopupInDeductions);
+
+  let sellerUsername: string | undefined;
+  let periodStart: string | undefined;
+  let periodEnd: string | undefined;
+  let detectedPeriodId: string | undefined;
+
+  let hasBlock1 = false;
+  let totalPendapatan = 0;
+  let hargaAsliProduk = 0;
+  let refundAmount = 0;
+  let totalPengeluaranRaw = 0;
+  let rawDisbursedIncome = 0;
+  let shippingFeeNet = 0;
+  let buyerPaidShipping = 0;
+  let orderLevelShippingCost = 0;
+  let shopeeShippingSubsidy = 0;
+  let returnShippingFee = 0;
+  let platformTotal = 0;
+  let platformAdminFee = 0;
+  let platformProcessFee = 0;
+  let freeShippingXtraTotal = 0;
+  let freeShippingXtraSubSum = 0;
+  let serviceTotal = 0;
+  let transactionFee = 0;
+  let promoXtraFee = 0;
+  let campaignFee = 0;
+  let amsCommission = 0;
+  let autoAdTopup = 0;
+  let biayaPromosiTotal = 0;
+  let sellerVoucher = 0;
+  let sellerCashback = 0;
+  let shopeeDiscount = 0;
+  let biayaLainnyaTotal = 0;
+  let pajakTotal = 0;
+  let pph22 = 0;
+
+  let adjustmentSummaryTotal: number | null = null;
+  const adjustments: IncomeAdjustmentItem[] = [];
+
+  let orderCount = 0;
+  let skuRowCount = 0;
+  let orderGrossGmv = 0;
+  let orderNetDisbursed = 0;
+  let orderAdminFee = 0;
+  let orderProcessFee = 0;
+  let orderFreeShippingXtra = 0;
+  let orderServiceFee = 0;
+  let orderCampaignFee = 0;
+  let orderAmsCommission = 0;
+  let orderAutoAdTopup = 0;
+  let orderPph22 = 0;
+  let orderReturnShippingFee = 0;
+  let orderVoucher = 0;
+  let orderCashback = 0;
+
+  const payMap = new Map<string, IncomePaymentMethodStat>();
+  const courierMap = new Map<string, IncomeCourierStat>();
+  const skuMap = new Map<string, IncomeSkuAggregate>();
+
+  for (const s of sheetResults) {
+    if (!sellerUsername && s.sellerUsername) sellerUsername = s.sellerUsername;
+    if (!periodStart && s.periodStart) periodStart = s.periodStart;
+    if (!periodEnd && s.periodEnd) periodEnd = s.periodEnd;
+    if (!detectedPeriodId && s.detectedPeriodId) detectedPeriodId = s.detectedPeriodId;
+
+    if (s.hasBlock1Summary) {
+      hasBlock1 = true;
+      totalPendapatan += s.totalPendapatan;
+      hargaAsliProduk += s.hargaAsliProduk;
+      refundAmount += s.refundAmount;
+      totalPengeluaranRaw += s.totalPengeluaranRaw;
+      rawDisbursedIncome += s.rawDisbursedIncome;
+      shippingFeeNet += s.shippingFeeNet;
+      buyerPaidShipping += s.buyerPaidShipping;
+      orderLevelShippingCost += s.orderLevelShippingCost;
+      shopeeShippingSubsidy += s.shopeeShippingSubsidy;
+      returnShippingFee += s.returnShippingFee;
+      platformTotal += s.platformTotal;
+      platformAdminFee += s.platformAdminFee;
+      platformProcessFee += s.platformProcessFee;
+      freeShippingXtraTotal += s.freeShippingXtraTotal;
+      freeShippingXtraSubSum += s.freeShippingXtraSubSum;
+      serviceTotal += s.serviceTotal;
+      transactionFee += s.transactionFee;
+      promoXtraFee += s.promoXtraFee;
+      campaignFee += s.campaignFee;
+      amsCommission += s.amsCommission;
+      autoAdTopup += s.autoAdTopup;
+      biayaPromosiTotal += s.biayaPromosiTotal;
+      sellerVoucher += s.sellerVoucher;
+      sellerCashback += s.sellerCashback;
+      shopeeDiscount += s.shopeeDiscount;
+      biayaLainnyaTotal += s.biayaLainnyaTotal;
+      pajakTotal += s.pajakTotal;
+      pph22 += s.pph22;
+    }
+
+    if (s.adjustmentSummaryTotal !== null) {
+      adjustmentSummaryTotal = (adjustmentSummaryTotal ?? 0) + s.adjustmentSummaryTotal;
+    }
+    if (s.adjustments.length > 0) {
+      adjustments.push(...s.adjustments);
+    }
+
+    if (s.hasBlock5Detail) {
+      orderCount += s.orderCount;
+      skuRowCount += s.skuRowCount;
+      orderGrossGmv += s.orderGrossGmv;
+      orderNetDisbursed += s.orderNetDisbursed;
+      orderAdminFee += s.orderAdminFee;
+      orderProcessFee += s.orderProcessFee;
+      orderFreeShippingXtra += s.orderFreeShippingXtra;
+      orderServiceFee += s.orderServiceFee;
+      orderCampaignFee += s.orderCampaignFee;
+      orderAmsCommission += s.orderAmsCommission;
+      orderAutoAdTopup += s.orderAutoAdTopup;
+      orderPph22 += s.orderPph22;
+      orderReturnShippingFee += s.orderReturnShippingFee;
+      orderVoucher += s.orderVoucher;
+      orderCashback += s.orderCashback;
+
+      for (const p of s.paymentMethodBreakdown) {
+        const prev = payMap.get(p.method);
+        if (prev) {
+          prev.orderCount += p.orderCount;
+          prev.grossProductValue += p.grossProductValue;
+          prev.buyerPaidTotal += p.buyerPaidTotal;
+          prev.netIncome += p.netIncome;
+        } else {
+          payMap.set(p.method, { ...p });
+        }
+      }
+
+      for (const c of s.courierBreakdown) {
+        const prev = courierMap.get(c.courier);
+        if (prev) {
+          prev.orderCount += c.orderCount;
+          prev.shippingCost += c.shippingCost;
+          prev.shopeeShippingSubsidy += c.shopeeShippingSubsidy;
+        } else {
+          courierMap.set(c.courier, { ...c });
+        }
+      }
+
+      for (const sk of s.skuFees) {
+        const key = sk.productId || `NAME::${normalizeKeyToken(sk.productName)}`;
+        const prev = skuMap.get(key);
+        if (prev) {
+          prev.skuRowCount += sk.skuRowCount;
+          prev.grossProductValue += sk.grossProductValue;
+          prev.netIncome += sk.netIncome;
+          prev.refundAmount += sk.refundAmount;
+          prev.adminFee += sk.adminFee;
+          prev.processFee += sk.processFee;
+          prev.freeShippingXtra += sk.freeShippingXtra;
+          prev.transactionFee += sk.transactionFee;
+          prev.servicePromoXtraFee += sk.servicePromoXtraFee;
+          prev.serviceFee += sk.serviceFee;
+          prev.campaignFee += sk.campaignFee;
+          prev.amsCommission += sk.amsCommission;
+          prev.taxPph22 += sk.taxPph22;
+          prev.returnShippingFee += sk.returnShippingFee;
+          prev.sellerVoucher += sk.sellerVoucher;
+          prev.sellerCashback += sk.sellerCashback;
+          prev.actualFeeTotal += sk.actualFeeTotal;
+        } else {
+          skuMap.set(key, { ...sk });
+        }
+      }
+    }
+  }
+
+  // Prefer Block 1 authoritative store totals; fallback to Block 5 Order rows only if Block 1 is absent
+  const totalGrossGmv = hasBlock1
+    ? hargaAsliProduk || totalPendapatan + refundAmount
+    : orderGrossGmv;
+  const resolvedRefund = hasBlock1 ? refundAmount : 0;
+  const resolvedPendapatan = hasBlock1
+    ? totalPendapatan || Math.max(0, totalGrossGmv - resolvedRefund)
+    : orderGrossGmv;
+  const resolvedRawDisbursed = hasBlock1 ? rawDisbursedIncome : orderNetDisbursed;
+
+  const adminFee = hasBlock1
+    ? platformTotal || platformAdminFee + platformProcessFee
+    : orderAdminFee + orderProcessFee;
+  const freeShippingXtra = hasBlock1
+    ? freeShippingXtraTotal || freeShippingXtraSubSum
+    : orderFreeShippingXtra;
+  const serviceFee = hasBlock1
+    ? serviceTotal || transactionFee + promoXtraFee
+    : orderServiceFee;
+
+  const promoSubSum = campaignFee + amsCommission + autoAdTopup;
+  const resolvedCampaignFee = hasBlock1 ? campaignFee : orderCampaignFee;
+  const resolvedAmsCommission = hasBlock1
+    ? amsCommission || (promoSubSum === 0 ? biayaPromosiTotal : 0)
+    : orderAmsCommission;
+  const resolvedAutoAdTopup = hasBlock1 ? autoAdTopup : orderAutoAdTopup;
+  const resolvedTaxPph22 = hasBlock1 ? pph22 || pajakTotal : orderPph22;
+  const resolvedShippingFeeNet = hasBlock1 ? shippingFeeNet : orderReturnShippingFee;
+  const resolvedSellerVoucher = hasBlock1 ? sellerVoucher : orderVoucher;
+  const resolvedCashback = hasBlock1 ? sellerCashback : orderCashback;
+  const otherFees = hasBlock1 ? biayaLainnyaTotal + shopeeDiscount : 0;
+
+  // CRITICAL Anti-Double-Counting:
+  // marketplaceDeductions EXCLUDES autoAdTopup (`Biaya Isi Saldo Otomatis (dari Penghasilan)`)
+  const marketplaceDeductions =
+    adminFee +
+    freeShippingXtra +
+    serviceFee +
+    resolvedCampaignFee +
+    resolvedAmsCommission +
+    resolvedTaxPph22 +
+    resolvedShippingFeeNet +
+    resolvedSellerVoucher +
+    resolvedCashback +
+    otherFees;
+
+  const totalDeductions = includeAutoAdTopup
+    ? marketplaceDeductions + resolvedAutoAdTopup
+    : marketplaceDeductions;
+
+  const effectiveNetIncome = includeAutoAdTopup
+    ? resolvedRawDisbursed || Math.max(0, resolvedPendapatan - totalDeductions)
+    : resolvedRawDisbursed > 0
+      ? resolvedRawDisbursed + resolvedAutoAdTopup
+      : Math.max(0, resolvedPendapatan - marketplaceDeductions);
+
+  const adjustmentNet =
+    adjustmentSummaryTotal !== null
+      ? adjustmentSummaryTotal
+      : adjustments.reduce((s, a) => s + a.amount, 0);
+  const adjustmentTotal = Math.abs(adjustmentNet);
+
+  return {
+    totalGrossGmv,
+    netDisbursedIncome: effectiveNetIncome,
+    adminFee,
+    serviceFee,
+    freeShippingXtra,
+    cashbackXtra: resolvedCashback,
+    shippingAdjustment: resolvedShippingFeeNet,
+    sellerVoucher: resolvedSellerVoucher,
+    otherFees: otherFees + resolvedCampaignFee + resolvedAmsCommission + resolvedTaxPph22,
+    totalDeductions,
+    sellerUsername,
+    periodStart,
+    periodEnd,
+    detectedPeriodId,
+    totalPendapatan: resolvedPendapatan,
+    refundAmount: resolvedRefund,
+    platformAdminFee: hasBlock1 ? platformAdminFee : orderAdminFee,
+    platformProcessFee: hasBlock1 ? platformProcessFee : orderProcessFee,
+    transactionFee: hasBlock1 ? transactionFee : 0,
+    promoXtraFee: hasBlock1 ? promoXtraFee : orderServiceFee,
+    amsCommission: resolvedAmsCommission,
+    campaignFee: resolvedCampaignFee,
+    autoAdTopup: resolvedAutoAdTopup,
+    shippingFeeNet: resolvedShippingFeeNet,
+    buyerPaidShipping,
+    orderLevelShippingCost,
+    shopeeShippingSubsidy,
+    returnShippingFee: hasBlock1 ? returnShippingFee : orderReturnShippingFee,
+    taxPph22: resolvedTaxPph22,
+    rawTotalPengeluaran: totalPengeluaranRaw || marketplaceDeductions + resolvedAutoAdTopup,
+    rawDisbursedIncome: resolvedRawDisbursed,
+    marketplaceDeductions,
+    includeAutoAdTopupInDeductions: includeAutoAdTopup,
+    adjustmentTotal,
+    adjustmentNet,
+    adjustments: adjustments.length > 0 ? adjustments : undefined,
+    orderCount,
+    skuRowCount,
+    orderLevelAutoAdTopup: orderAutoAdTopup,
+    paymentMethodBreakdown: Array.from(payMap.values()).sort((a, b) => b.orderCount - a.orderCount),
+    courierBreakdown: Array.from(courierMap.values()).sort((a, b) => b.orderCount - a.orderCount),
+    skuFees: Array.from(skuMap.values()).sort((a, b) => b.grossProductValue - a.grossProductValue),
+  };
+}
+
+/**
+ * 5. Parser for Income.sudah dilepas*.xlsx / Shopee Laporan Penghasilan (.xlsx or .csv)
+ */
+export async function parseIncomeFile(
+  file: File,
+  options?: ParseIncomeOptions
+): Promise<ParsedFileResult<IncomeBreakdown>> {
+  let workbook: XLSX.WorkBook;
+  try {
+    if (file.name.toLowerCase().endsWith('.csv')) {
+      const text = await file.text();
+      workbook = XLSX.read(text, { type: 'string', cellDates: false });
+    } else {
+      const buffer = await file.arrayBuffer();
+      workbook = XLSX.read(buffer, { type: 'array', cellDates: false });
+    }
+  } catch (err: any) {
+    return {
+      data: null,
+      warnings: [err?.message || `File Penghasilan Shopee (${file.name}) tidak terbaca.`],
+      missingColumns: ['Total Gross GMV', 'Dana Bersih Dilepas', 'Potongan Admin & Layanan'],
+    };
+  }
+
+  const sheetResults: ParsedIncomeSheetResult[] = [];
+  for (const name of workbook.SheetNames) {
+    const ws = workbook.Sheets[name];
+    if (!ws) continue;
+    sheetResults.push(parseIncomeSheet(ws, name));
+  }
+
+  const recognizedMultiBlock = sheetResults.some(
+    (s) => s.hasBlock1Summary || s.hasBlock5Detail || s.hasBlock2Adjustments
+  );
+
+  if (recognizedMultiBlock) {
+    const merged = mergeParsedIncomeSheets(sheetResults, options);
+    const missingColumns: string[] = [];
+    if (merged.totalGrossGmv === 0 && (merged.totalPendapatan || 0) === 0) {
+      missingColumns.push('Harga Asli Produk / 1. Total Pendapatan');
+    }
+    if ((merged.rawDisbursedIncome || 0) === 0 && merged.netDisbursedIncome === 0) {
+      missingColumns.push('3. Total yang Dilepas / Total Penghasilan');
+    }
+
+    const warnings: string[] = [];
+    if (missingColumns.length > 0) {
+      warnings.push(
+        `Laporan Income (${file.name}): kolom wajib tidak ditemukan -> ${missingColumns.join(', ')}.`
+      );
+    }
+
+    const detectedSheets = sheetResults
+      .filter((s) => s.hasBlock1Summary || s.hasBlock5Detail)
+      .map((s) => s.sheetName)
+      .join(', ');
+
+    return {
+      data: merged,
+      warnings,
+      missingColumns,
+      detectedSheet: detectedSheets || workbook.SheetNames[0],
+      rowCount: (merged.orderCount || 0) + (merged.skuRowCount || 0),
+    };
+  }
+
+  // Fallback for legacy flat Income tables or simple Key-Value sheets
   const keywords = [
     'penghasilan',
     'dana dilepas',
@@ -1317,7 +2882,6 @@ export async function parseIncomeFile(file: File): Promise<ParsedFileResult<Inco
 
   let matchedCols = 0;
 
-  // Try transaction-level table first (each row = 1 order released)
   for (const table of tables) {
     const headers = table.headers;
     const colGross = findColumnKey(headers, ['harga asli produk', 'total harga produk', 'subtotal produk', 'total penjualan', 'gross gmv', 'total gross']);
@@ -1351,37 +2915,36 @@ export async function parseIncomeFile(file: File): Promise<ParsedFileResult<Inco
     }
   }
 
-  // Fallback: Summary sheet Key-Value pairs
   if (matchedCols === 0) {
     for (const table of tables) {
       for (const row of table.matrix) {
         if (!row || row.length < 2) continue;
-        const k = normalizeHeaderText(row[0]);
-        const v = row[1];
-        if (!k) continue;
+        const { labelNorm: k, firstNumericRight } = getLabelAndRightValue(row);
+        if (!k || firstNumericRight === null) continue;
+        const v = firstNumericRight;
         if ((k.includes('harga asli produk') || k.includes('total harga produk') || k.includes('total penjualan')) && !breakdown.totalGrossGmv) {
-          breakdown.totalGrossGmv = Math.round(parseIndoNumber(v));
+          breakdown.totalGrossGmv = Math.round(v);
           matchedCols++;
         } else if ((k.includes('total penghasilan') || k.includes('dana dilepas')) && !breakdown.netDisbursedIncome) {
-          breakdown.netDisbursedIncome = Math.round(parseIndoNumber(v));
+          breakdown.netDisbursedIncome = Math.round(v);
           matchedCols++;
         } else if (k.includes('administrasi') || k.includes('admin fee')) {
-          breakdown.adminFee += Math.abs(Math.round(parseIndoNumber(v)));
+          breakdown.adminFee += Math.abs(Math.round(v));
           matchedCols++;
         } else if (k.includes('biaya layanan') || k.includes('service fee')) {
-          breakdown.serviceFee += Math.abs(Math.round(parseIndoNumber(v)));
+          breakdown.serviceFee += Math.abs(Math.round(v));
           matchedCols++;
         } else if (k.includes('gratis ongkir')) {
-          breakdown.freeShippingXtra += Math.abs(Math.round(parseIndoNumber(v)));
+          breakdown.freeShippingXtra += Math.abs(Math.round(v));
           matchedCols++;
         } else if (k.includes('cashback')) {
-          breakdown.cashbackXtra += Math.abs(Math.round(parseIndoNumber(v)));
+          breakdown.cashbackXtra += Math.abs(Math.round(v));
           matchedCols++;
         } else if (k.includes('selisih ongkir') || k.includes('penyesuaian ongkir')) {
-          breakdown.shippingAdjustment += Math.abs(Math.round(parseIndoNumber(v)));
+          breakdown.shippingAdjustment += Math.abs(Math.round(v));
           matchedCols++;
         } else if (k.includes('voucher')) {
-          breakdown.sellerVoucher += Math.abs(Math.round(parseIndoNumber(v)));
+          breakdown.sellerVoucher += Math.abs(Math.round(v));
           matchedCols++;
         }
       }
@@ -1399,6 +2962,7 @@ export async function parseIncomeFile(file: File): Promise<ParsedFileResult<Inco
 
   if (itemizedSum > 0) {
     breakdown.totalDeductions = itemizedSum;
+    breakdown.marketplaceDeductions = itemizedSum;
     if (breakdown.totalGrossGmv > 0 && breakdown.netDisbursedIncome === 0) {
       breakdown.netDisbursedIncome = breakdown.totalGrossGmv - itemizedSum;
     } else if (breakdown.netDisbursedIncome > 0 && breakdown.totalGrossGmv === 0) {
@@ -1406,8 +2970,11 @@ export async function parseIncomeFile(file: File): Promise<ParsedFileResult<Inco
     }
   } else if (breakdown.totalGrossGmv > 0 && breakdown.netDisbursedIncome > 0) {
     breakdown.totalDeductions = Math.max(0, breakdown.totalGrossGmv - breakdown.netDisbursedIncome);
+    breakdown.marketplaceDeductions = breakdown.totalDeductions;
     breakdown.otherFees = breakdown.totalDeductions;
   }
+
+  breakdown.rawDisbursedIncome = breakdown.netDisbursedIncome;
 
   const missingColumns: string[] = [];
   if (breakdown.totalGrossGmv === 0) missingColumns.push('Total Gross GMV / Harga Asli Produk');
@@ -1425,6 +2992,121 @@ export async function parseIncomeFile(file: File): Promise<ParsedFileResult<Inco
     detectedSheet: bestTable.sheetName,
     rowCount: bestTable.rawRows.length,
   };
+}
+
+/**
+ * Match Block 5 per-SKU actual fees from Laporan Penghasilan onto ProductMonthlySale rows
+ * by ID Produk (productCode/parentSku/sku) first, then normalized Nama Produk.
+ */
+export function mergeIncomeSkuFeesIntoProducts(
+  products: ProductMonthlySale[],
+  skuFees: IncomeSkuAggregate[] | undefined
+): { products: ProductMonthlySale[]; matchedCount: number } {
+  if (!skuFees || skuFees.length === 0 || products.length === 0) {
+    return { products, matchedCount: 0 };
+  }
+
+  const byId = new Map<string, IncomeSkuAggregate>();
+  const byNormName = new Map<string, IncomeSkuAggregate>();
+  for (const s of skuFees) {
+    if (s.productId && !s.productId.startsWith('NAME::')) {
+      byId.set(s.productId.trim(), s);
+    }
+    const norm = normalizeKeyToken(stripAdTitleSuffix(s.productName));
+    if (norm && !byNormName.has(norm)) {
+      byNormName.set(norm, s);
+    }
+  }
+
+  let matchedCount = 0;
+  const updated = products.map((p) => {
+    const candidates = [p.productCode, p.parentSku, p.sku]
+      .map((x) => String(x ?? '').trim())
+      .filter(Boolean);
+    let feeItem: IncomeSkuAggregate | undefined;
+    for (const c of candidates) {
+      if (byId.has(c)) {
+        feeItem = byId.get(c);
+        break;
+      }
+    }
+
+    if (!feeItem) {
+      const normP = normalizeKeyToken(stripAdTitleSuffix(p.productName));
+      if (normP && byNormName.has(normP)) {
+        feeItem = byNormName.get(normP);
+      }
+    }
+
+    if (!feeItem) return p;
+    matchedCount += 1;
+
+    const actualFeeTotal = Math.round(feeItem.actualFeeTotal);
+    const adminFee = Math.round(feeItem.adminFee + feeItem.processFee);
+    const denomGmv = p.gmv > 0 ? p.gmv : feeItem.grossProductValue;
+    const deductionRateUsed =
+      denomGmv > 0 ? Number(((actualFeeTotal / denomGmv) * 100).toFixed(2)) : p.deductionRateUsed;
+    const netMarginEstimate = Math.round(
+      p.gmv - actualFeeTotal - p.totalHpp - (p.adSpendShare || 0)
+    );
+    const marginPercent = p.gmv > 0 ? (netMarginEstimate / p.gmv) * 100 : 0;
+
+    return {
+      ...p,
+      productCode: p.productCode || (!feeItem.productId.startsWith('NAME::') ? feeItem.productId : undefined),
+      adminFee,
+      actualFeeTotal,
+      deductionRateUsed,
+      netMarginEstimate,
+      marginPercent,
+    };
+  });
+
+  return { products: updated, matchedCount };
+}
+
+/**
+ * Fallback product builder when Laporan Penghasilan is uploaded standalone without parentskudetail
+ */
+export function buildProductsFromIncomeSkuFees(
+  skuFees: IncomeSkuAggregate[] | undefined,
+  masterCogs: MasterCogsItem[],
+  periodId: string
+): ProductMonthlySale[] {
+  if (!skuFees || skuFees.length === 0) return [];
+
+  return skuFees.map((sk, idx) => {
+    const cleanId = sk.productId && !sk.productId.startsWith('NAME::') ? sk.productId : `INC-SKU-${idx + 1}`;
+    const match = matchProductHpp(cleanId, cleanId, sk.productName, masterCogs);
+    const unitsSold = Math.max(1, sk.skuRowCount);
+    const totalHpp = Math.round(match.hppUnit * unitsSold);
+    const actualFeeTotal = Math.round(sk.actualFeeTotal);
+    const gmv = Math.round(sk.grossProductValue);
+    const deductionRateUsed =
+      gmv > 0 ? Number(((actualFeeTotal / gmv) * 100).toFixed(2)) : 0;
+    const netMarginEstimate = Math.round(gmv - actualFeeTotal - totalHpp);
+    const marginPercent = gmv > 0 ? (netMarginEstimate / gmv) * 100 : 0;
+
+    return {
+      id: `${periodId}_${cleanId}_${idx}`,
+      sku: cleanId,
+      parentSku: cleanId,
+      productCode: !sk.productId.startsWith('NAME::') ? sk.productId : undefined,
+      productName: sk.productName || cleanId,
+      category: match.category || 'Umum',
+      unitsSold,
+      gmv,
+      sellingPrice: unitsSold > 0 ? Math.round(gmv / unitsSold) : gmv,
+      hppUnit: match.hppUnit,
+      totalHpp,
+      adminFee: Math.round(sk.adminFee + sk.processFee),
+      actualFeeTotal,
+      deductionRateUsed,
+      netMarginEstimate,
+      marginPercent,
+      matchedStatus: match.matchedStatus,
+    };
+  });
 }
 
 function normalizeKeyToken(text: string): string {
@@ -1622,8 +3304,12 @@ export function recalculatePeriodWithCatalog(
     const hppUnit = match.matchedStatus !== 'unmatched' ? match.hppUnit : prod.hppUnit;
     const totalHpp = Math.round(hppUnit * prod.unitsSold);
     const estFeeRate = period.totalGmv > 0 ? period.totalDeductions / period.totalGmv : 0.165;
-    const estFee = Math.round(prod.gmv * estFeeRate);
-    const netMarginEstimate = prod.gmv - estFee - totalHpp;
+    const estFee =
+      prod.actualFeeTotal !== undefined && prod.actualFeeTotal > 0
+        ? prod.actualFeeTotal
+        : Math.round(prod.gmv * estFeeRate);
+    const adSpendShare = prod.adSpendShare || 0;
+    const netMarginEstimate = Math.round(prod.gmv - estFee - totalHpp - adSpendShare);
     const marginPercent = prod.gmv > 0 ? (netMarginEstimate / prod.gmv) * 100 : 0;
 
     return {
@@ -1678,6 +3364,18 @@ export function aggregateYtdPeriod(
   let adGmv = 0;
   let impressions = 0;
   let clicks = 0;
+  let directGmv = 0;
+  let adCartAdds = 0;
+  let adConversions = 0;
+  let adDirectConversions = 0;
+  let adUnitsSold = 0;
+  let adDirectUnitsSold = 0;
+  let voucherAmount = 0;
+  let voucheredSales = 0;
+  let autoAdSpend = 0;
+  let autoAdGmv = 0;
+  let manualAdSpend = 0;
+  let manualAdGmv = 0;
 
   let totalOrders = 0;
   let totalBuyers = 0;
@@ -1696,9 +3394,32 @@ export function aggregateYtdPeriod(
     sellerVoucher: 0,
     otherFees: 0,
     totalDeductions: 0,
+    refundAmount: 0,
+    platformAdminFee: 0,
+    platformProcessFee: 0,
+    transactionFee: 0,
+    promoXtraFee: 0,
+    amsCommission: 0,
+    campaignFee: 0,
+    autoAdTopup: 0,
+    shippingFeeNet: 0,
+    taxPph22: 0,
+    rawDisbursedIncome: 0,
+    marketplaceDeductions: 0,
+    adjustmentTotal: 0,
+    adjustmentNet: 0,
+    adjustments: [],
+    orderCount: 0,
+    skuRowCount: 0,
+    paymentMethodBreakdown: [],
+    courierBreakdown: [],
   };
 
+  const payAggMap = new Map<string, IncomePaymentMethodStat>();
+  const courierAggMap = new Map<string, IncomeCourierStat>();
+
   const productMap = new Map<string, ProductMonthlySale>();
+  const campaignMap = new Map<string, AdCampaignItem>();
   const funnelAgg = { views: 0, clicks: 0, cartAdds: 0, orders: 0 };
   const healthAgg = {
     canceled: 0,
@@ -1719,6 +3440,18 @@ export function aggregateYtdPeriod(
     adGmv += p.ads.adGmv;
     impressions += p.ads.impressions;
     clicks += p.ads.clicks;
+    directGmv += p.ads.directGmv || 0;
+    adCartAdds += p.ads.cartAdds || 0;
+    adConversions += p.ads.conversions || 0;
+    adDirectConversions += p.ads.directConversions || 0;
+    adUnitsSold += p.ads.unitsSold || 0;
+    adDirectUnitsSold += p.ads.directUnitsSold || 0;
+    voucherAmount += p.ads.voucherAmount || 0;
+    voucheredSales += p.ads.voucheredSales || 0;
+    autoAdSpend += p.ads.autoAdSpend || 0;
+    autoAdGmv += p.ads.autoAdGmv || 0;
+    manualAdSpend += p.ads.manualAdSpend || 0;
+    manualAdGmv += p.ads.manualAdGmv || 0;
 
     totalOrders += p.shopStats.totalOrders;
     totalBuyers += p.shopStats.totalBuyers;
@@ -1780,6 +3513,88 @@ export function aggregateYtdPeriod(
     inc.sellerVoucher += p.incomeBreakdown.sellerVoucher;
     inc.otherFees += p.incomeBreakdown.otherFees;
     inc.totalDeductions += p.incomeBreakdown.totalDeductions;
+    inc.refundAmount = (inc.refundAmount || 0) + (p.incomeBreakdown.refundAmount || 0);
+    inc.platformAdminFee = (inc.platformAdminFee || 0) + (p.incomeBreakdown.platformAdminFee || 0);
+    inc.platformProcessFee = (inc.platformProcessFee || 0) + (p.incomeBreakdown.platformProcessFee || 0);
+    inc.transactionFee = (inc.transactionFee || 0) + (p.incomeBreakdown.transactionFee || 0);
+    inc.promoXtraFee = (inc.promoXtraFee || 0) + (p.incomeBreakdown.promoXtraFee || 0);
+    inc.amsCommission = (inc.amsCommission || 0) + (p.incomeBreakdown.amsCommission || 0);
+    inc.campaignFee = (inc.campaignFee || 0) + (p.incomeBreakdown.campaignFee || 0);
+    inc.autoAdTopup = (inc.autoAdTopup || 0) + (p.incomeBreakdown.autoAdTopup || 0);
+    inc.shippingFeeNet = (inc.shippingFeeNet || 0) + (p.incomeBreakdown.shippingFeeNet || 0);
+    inc.taxPph22 = (inc.taxPph22 || 0) + (p.incomeBreakdown.taxPph22 || 0);
+    inc.rawDisbursedIncome =
+      (inc.rawDisbursedIncome || 0) +
+      (p.incomeBreakdown.rawDisbursedIncome ?? p.incomeBreakdown.netDisbursedIncome);
+    inc.marketplaceDeductions =
+      (inc.marketplaceDeductions || 0) +
+      (p.incomeBreakdown.marketplaceDeductions ?? p.incomeBreakdown.totalDeductions);
+    inc.adjustmentTotal = (inc.adjustmentTotal || 0) + (p.incomeBreakdown.adjustmentTotal || 0);
+    inc.adjustmentNet = (inc.adjustmentNet || 0) + (p.incomeBreakdown.adjustmentNet || 0);
+    inc.orderCount = (inc.orderCount || 0) + (p.incomeBreakdown.orderCount || 0);
+    inc.skuRowCount = (inc.skuRowCount || 0) + (p.incomeBreakdown.skuRowCount || 0);
+    if (Array.isArray(p.incomeBreakdown.adjustments)) {
+      inc.adjustments?.push(...p.incomeBreakdown.adjustments);
+    }
+    if (Array.isArray(p.incomeBreakdown.paymentMethodBreakdown)) {
+      for (const pm of p.incomeBreakdown.paymentMethodBreakdown) {
+        const prevPm = payAggMap.get(pm.method);
+        if (prevPm) {
+          prevPm.orderCount += pm.orderCount;
+          prevPm.grossProductValue += pm.grossProductValue;
+          prevPm.buyerPaidTotal += pm.buyerPaidTotal;
+          prevPm.netIncome += pm.netIncome;
+        } else {
+          payAggMap.set(pm.method, { ...pm });
+        }
+      }
+    }
+    if (Array.isArray(p.incomeBreakdown.courierBreakdown)) {
+      for (const cr of p.incomeBreakdown.courierBreakdown) {
+        const prevCr = courierAggMap.get(cr.courier);
+        if (prevCr) {
+          prevCr.orderCount += cr.orderCount;
+          prevCr.shippingCost += cr.shippingCost;
+          prevCr.shopeeShippingSubsidy += cr.shopeeShippingSubsidy;
+        } else {
+          courierAggMap.set(cr.courier, { ...cr });
+        }
+      }
+    }
+
+    if (Array.isArray(p.adCampaigns)) {
+      for (const c of p.adCampaigns) {
+        const cKey = (c.productCode || c.name).trim().toLowerCase();
+        const ex = campaignMap.get(cKey);
+        if (ex) {
+          ex.impressions += c.impressions;
+          ex.clicks += c.clicks;
+          ex.cartAdds += c.cartAdds;
+          ex.conversions += c.conversions;
+          ex.directConversions += c.directConversions;
+          ex.unitsSold += c.unitsSold;
+          ex.directUnitsSold += c.directUnitsSold;
+          ex.adGmv += c.adGmv;
+          ex.directGmv += c.directGmv;
+          ex.adSpend += c.adSpend;
+          ex.voucherAmount += c.voucherAmount;
+          ex.voucheredSales += c.voucheredSales;
+          ex.ctr = ex.impressions > 0 ? Number(((ex.clicks / ex.impressions) * 100).toFixed(2)) : 0;
+          ex.cartRate = ex.clicks > 0 ? Number(((ex.cartAdds / ex.clicks) * 100).toFixed(2)) : 0;
+          ex.conversionRate = ex.clicks > 0 ? Number(((ex.conversions / ex.clicks) * 100).toFixed(2)) : 0;
+          ex.directConversionRate = ex.clicks > 0 ? Number(((ex.directConversions / ex.clicks) * 100).toFixed(2)) : 0;
+          ex.costPerConversion = ex.conversions > 0 ? Number((ex.adSpend / ex.conversions).toFixed(2)) : 0;
+          ex.directCostPerConversion = ex.directConversions > 0 ? Number((ex.adSpend / ex.directConversions).toFixed(2)) : 0;
+          ex.roas = ex.adSpend > 0 ? Number((ex.adGmv / ex.adSpend).toFixed(2)) : 0;
+          ex.directRoas = ex.adSpend > 0 ? Number((ex.directGmv / ex.adSpend).toFixed(2)) : 0;
+          ex.acos = ex.adGmv > 0 ? Number(((ex.adSpend / ex.adGmv) * 100).toFixed(2)) : 0;
+          ex.directAcos = ex.directGmv > 0 ? Number(((ex.adSpend / ex.directGmv) * 100).toFixed(2)) : 0;
+          if (c.status.toLowerCase().includes('berjalan')) ex.status = c.status;
+        } else {
+          campaignMap.set(cKey, { ...c });
+        }
+      }
+    }
 
     for (const prod of p.products) {
       const key = prod.sku.toUpperCase();
@@ -1792,6 +3607,14 @@ export function aggregateYtdPeriod(
         existing.clicks = (existing.clicks || 0) + (prod.clicks || 0);
         existing.cartAdds = (existing.cartAdds || 0) + (prod.cartAdds || 0);
         existing.adRevenue = (existing.adRevenue || 0) + (prod.adRevenue || 0);
+        existing.adImpressions = (existing.adImpressions || 0) + (prod.adImpressions || 0);
+        existing.adClicks = (existing.adClicks || 0) + (prod.adClicks || 0);
+        existing.adCartAdds = (existing.adCartAdds || 0) + (prod.adCartAdds || 0);
+        existing.adConversions = (existing.adConversions || 0) + (prod.adConversions || 0);
+        existing.adUnitsSold = (existing.adUnitsSold || 0) + (prod.adUnitsSold || 0);
+        existing.adDirectGmv = (existing.adDirectGmv || 0) + (prod.adDirectGmv || 0);
+        existing.adVoucherAmount = (existing.adVoucherAmount || 0) + (prod.adVoucherAmount || 0);
+        existing.adVoucheredSales = (existing.adVoucheredSales || 0) + (prod.adVoucheredSales || 0);
         existing.adminFee = (existing.adminFee || 0) + (prod.adminFee || 0);
         existing.actualFeeTotal = (existing.actualFeeTotal || 0) + (prod.actualFeeTotal || 0);
         existing.estimatedShopeeFee = (existing.estimatedShopeeFee || 0) + (prod.estimatedShopeeFee || 0);
@@ -1813,6 +3636,26 @@ export function aggregateYtdPeriod(
           (existing.adSpendShare || 0) > 0
             ? Number((((existing.adRevenue || 0) / (existing.adSpendShare || 1))).toFixed(2))
             : existing.roas;
+        existing.adCtr =
+          (existing.adImpressions || 0) > 0
+            ? Number((((existing.adClicks || 0) / (existing.adImpressions || 1)) * 100).toFixed(2))
+            : existing.adCtr;
+        existing.adConversionRate =
+          (existing.adClicks || 0) > 0
+            ? Number((((existing.adConversions || 0) / (existing.adClicks || 1)) * 100).toFixed(2))
+            : existing.adConversionRate;
+        existing.adDirectRoas =
+          (existing.adSpendShare || 0) > 0
+            ? Number((((existing.adDirectGmv || 0) / (existing.adSpendShare || 1))).toFixed(2))
+            : existing.adDirectRoas;
+        existing.adAcos =
+          (existing.adRevenue || 0) > 0
+            ? Number((((existing.adSpendShare || 0) / (existing.adRevenue || 1)) * 100).toFixed(2))
+            : existing.adAcos;
+        existing.adCostPerConversion =
+          (existing.adConversions || 0) > 0
+            ? Math.round((existing.adSpendShare || 0) / (existing.adConversions || 1))
+            : existing.adCostPerConversion;
         existing.marginPercent = existing.gmv > 0 ? (existing.netMarginEstimate / existing.gmv) * 100 : 0;
       } else {
         productMap.set(key, { ...prod });
@@ -1824,11 +3667,23 @@ export function aggregateYtdPeriod(
   const profitMargin = totalGmv > 0 ? (netProfit / totalGmv) * 100 : 0;
   const roas = adSpend > 0 ? adGmv / adSpend : 0;
   const cir = adGmv > 0 ? (adSpend / adGmv) * 100 : 0;
-  const ctr = impressions > 0 ? (clicks / impressions) * 100 : 0;
   const cpc = clicks > 0 ? Math.round(adSpend / clicks) : 0;
+  const directRoas = adSpend > 0 ? directGmv / adSpend : 0;
+  const directCir = directGmv > 0 ? (adSpend / directGmv) * 100 : 0;
+  const adCartRate = clicks > 0 ? (adCartAdds / clicks) * 100 : 0;
+  const adConvRate = clicks > 0 ? (adConversions / clicks) * 100 : 0;
+  const costPerConv = adConversions > 0 ? Math.round(adSpend / adConversions) : 0;
+  const ctr = impressions > 0 ? (clicks / impressions) * 100 : 0;
   const conversionRate = visitors > 0 ? (totalOrders / visitors) * 100 : 0;
   const repeatPurchaseRate = totalOrders > 0 ? repeatWeightedSum / totalOrders : 0;
   const totalWithCanceled = totalOrders + healthAgg.canceled;
+  const mergedCampaigns = Array.from(campaignMap.values());
+  inc.paymentMethodBreakdown = Array.from(payAggMap.values()).sort(
+    (a, b) => b.orderCount - a.orderCount
+  );
+  inc.courierBreakdown = Array.from(courierAggMap.values()).sort(
+    (a, b) => b.orderCount - a.orderCount
+  );
 
   return {
     periodId: `YTD-${yearLabel}`,
@@ -1860,7 +3715,27 @@ export function aggregateYtdPeriod(
       roas: Number(roas.toFixed(2)),
       cir: Number(cir.toFixed(2)),
       cpc,
+      directGmv,
+      directRoas: Number(directRoas.toFixed(2)),
+      directCir: Number(directCir.toFixed(2)),
+      cartAdds: adCartAdds,
+      cartRate: Number(adCartRate.toFixed(2)),
+      conversions: adConversions,
+      directConversions: adDirectConversions,
+      conversionRate: Number(adConvRate.toFixed(2)),
+      costPerConversion: costPerConv,
+      unitsSold: adUnitsSold,
+      directUnitsSold: adDirectUnitsSold,
+      voucherAmount,
+      voucheredSales,
+      autoAdSpend,
+      autoAdGmv,
+      manualAdSpend,
+      manualAdGmv,
+      campaignCount: mergedCampaigns.length,
+      activeCampaignCount: mergedCampaigns.filter((c) => c.status.toLowerCase().includes('berjalan')).length,
     },
+    adCampaigns: mergedCampaigns.length > 0 ? mergedCampaigns : undefined,
     incomeBreakdown: inc,
     products: Array.from(productMap.values()),
     funnel: funnelAgg,

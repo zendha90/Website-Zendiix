@@ -27,6 +27,110 @@ export interface AdCampaignStats {
   roas: number;
   cir: number;
   cpc: number;
+  directGmv?: number;
+  directRoas?: number;
+  directCir?: number;
+  cartAdds?: number;
+  cartRate?: number;
+  conversions?: number;
+  directConversions?: number;
+  conversionRate?: number;
+  costPerConversion?: number;
+  unitsSold?: number;
+  directUnitsSold?: number;
+  voucherAmount?: number;
+  voucheredSales?: number;
+  autoAdSpend?: number;
+  autoAdGmv?: number;
+  manualAdSpend?: number;
+  manualAdGmv?: number;
+  campaignCount?: number;
+  activeCampaignCount?: number;
+}
+
+export interface AdCampaignItem {
+  id: string;
+  order?: number;
+  name: string;
+  status: string;
+  adType: string;
+  productCode: string;
+  biddingMode: string;
+  placement: string;
+  startDate?: string;
+  endDate?: string;
+  impressions: number;
+  clicks: number;
+  ctr: number;
+  cartAdds: number;
+  cartRate: number;
+  conversions: number;
+  directConversions: number;
+  conversionRate: number;
+  directConversionRate: number;
+  costPerConversion: number;
+  directCostPerConversion: number;
+  unitsSold: number;
+  directUnitsSold: number;
+  adGmv: number;
+  directGmv: number;
+  adSpend: number;
+  roas: number;
+  directRoas: number;
+  acos: number;
+  directAcos: number;
+  voucherAmount: number;
+  voucheredSales: number;
+  isAutoStoreCampaign: boolean;
+  matchedProductSku?: string;
+  matchedProductName?: string;
+}
+
+export interface IncomeAdjustmentItem {
+  no?: number;
+  date: string;
+  type: string;
+  reason?: string;
+  amount: number;
+  orderNo: string;
+  releaseDate?: string;
+}
+
+export interface IncomePaymentMethodStat {
+  method: string;
+  orderCount: number;
+  grossProductValue: number;
+  buyerPaidTotal: number;
+  netIncome: number;
+}
+
+export interface IncomeCourierStat {
+  courier: string;
+  orderCount: number;
+  shippingCost: number;
+  shopeeShippingSubsidy: number;
+}
+
+export interface IncomeSkuAggregate {
+  productId: string;
+  productName: string;
+  skuRowCount: number;
+  grossProductValue: number;
+  netIncome: number;
+  refundAmount: number;
+  adminFee: number;
+  processFee: number;
+  freeShippingXtra: number;
+  transactionFee: number;
+  servicePromoXtraFee: number;
+  serviceFee: number;
+  campaignFee: number;
+  amsCommission: number;
+  taxPph22: number;
+  returnShippingFee: number;
+  sellerVoucher: number;
+  sellerCashback: number;
+  actualFeeTotal: number;
 }
 
 export interface IncomeBreakdown {
@@ -40,6 +144,44 @@ export interface IncomeBreakdown {
   sellerVoucher: number;
   otherFees: number;
   totalDeductions: number;
+
+  // Extended Shopee Seller Centre "Laporan Penghasilan" breakdown
+  sellerUsername?: string;
+  periodStart?: string;
+  periodEnd?: string;
+  detectedPeriodId?: string;
+  totalPendapatan?: number;
+  refundAmount?: number;
+  platformAdminFee?: number;
+  platformProcessFee?: number;
+  transactionFee?: number;
+  promoXtraFee?: number;
+  amsCommission?: number;
+  campaignFee?: number;
+  autoAdTopup?: number;
+  shippingFeeNet?: number;
+  buyerPaidShipping?: number;
+  orderLevelShippingCost?: number;
+  shopeeShippingSubsidy?: number;
+  returnShippingFee?: number;
+  taxPph22?: number;
+  rawTotalPengeluaran?: number;
+  rawDisbursedIncome?: number;
+  marketplaceDeductions?: number;
+  includeAutoAdTopupInDeductions?: boolean;
+
+  // Block 2: Ringkasan Biaya Penyesuaian
+  adjustmentTotal?: number;
+  adjustmentNet?: number;
+  adjustments?: IncomeAdjustmentItem[];
+
+  // Block 5: Order vs Sku breakdown
+  orderCount?: number;
+  skuRowCount?: number;
+  orderLevelAutoAdTopup?: number;
+  paymentMethodBreakdown?: IncomePaymentMethodStat[];
+  courierBreakdown?: IncomeCourierStat[];
+  skuFees?: IncomeSkuAggregate[];
 }
 
 export interface StoreFunnelMetrics {
@@ -82,6 +224,7 @@ export interface ProductMonthlySale {
   id: string;
   sku: string;
   parentSku: string;
+  productCode?: string;
   productName: string;
   category: string;
   unitsSold: number;
@@ -98,6 +241,21 @@ export interface ProductMonthlySale {
   repeatRate?: number;
   adRevenue?: number;
   roas?: number;
+  adImpressions?: number;
+  adClicks?: number;
+  adCtr?: number;
+  adCartAdds?: number;
+  adConversions?: number;
+  adConversionRate?: number;
+  adUnitsSold?: number;
+  adDirectGmv?: number;
+  adDirectRoas?: number;
+  adAcos?: number;
+  adCostPerConversion?: number;
+  adVoucherAmount?: number;
+  adVoucheredSales?: number;
+  adCampaignStatus?: string;
+  adBiddingMode?: string;
   adminFee?: number;
   actualFeeTotal?: number;
   deductionRateUsed?: number;
@@ -123,6 +281,7 @@ export interface MonthlyFinancialKPIs {
   profitMargin: number;
   shopStats: ShopStats;
   ads: AdCampaignStats;
+  adCampaigns?: AdCampaignItem[];
   incomeBreakdown: IncomeBreakdown;
   products: ProductMonthlySale[];
   funnel?: StoreFunnelMetrics;
@@ -141,6 +300,7 @@ export type DeductionSourceMode = 'auto' | 'manual' | 'mixed';
 export interface AnalysisSettings {
   deductionMode: DeductionSourceMode;
   manualDeductionPct: number;
+  includeAutoAdTopupInDeductions?: boolean;
   convHighPct: number;
   marginLowPct: number;
   minSalesUnits: number;
@@ -184,7 +344,7 @@ export type ShopeeAnalyticsTab =
   | 'products_ads'
   | 'growth'
   | 'trends'
-  | 'integrations';
+  | 'ai_analyst';
 
 export type SqlDialect = 'postgresql' | 'mysql';
 
@@ -200,9 +360,24 @@ export interface ImportPreviewSummary {
   warnings: string[];
 }
 
+export interface AiProductHighlight {
+  sku: string;
+  nama: string;
+  insight: string;
+  aksi: string;
+}
+
 export interface AiFinancialInsightsResponse {
   ringkasanEksekutif: string;
   skorKesehatan: string;
+  analisisFinansial: {
+    ringkasanProfitabilitas: string;
+    sorotanPotonganShopee: string[];
+  };
+  analisisProduk: {
+    produkUnggulan: AiProductHighlight[];
+    produkPerluPerhatian: AiProductHighlight[];
+  };
   temuanKritis: string[];
   aksiPrioritas: {
     judul: string;

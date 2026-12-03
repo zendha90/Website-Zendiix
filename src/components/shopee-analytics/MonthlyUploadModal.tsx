@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -9,11 +9,13 @@ import {
   X,
 } from 'lucide-react';
 import {
+  IncomeBreakdown,
   MasterCogsItem,
   MonthlyFinancialKPIs,
   ProductMonthlySale,
 } from '../../types/shopeeAnalytics';
 import {
+  buildProductsFromIncomeSkuFees,
   classifyDroppedFiles,
   formatNumber,
   formatPercent,
@@ -21,6 +23,8 @@ import {
   getMonthLabel,
   INDONESIAN_MONTHS,
   matchProductHpp,
+  mergeAdsIntoProducts,
+  mergeIncomeSkuFeesIntoProducts,
   parseAdsFile,
   parseIncomeFile,
   parseMasterPriceFile,
@@ -35,6 +39,8 @@ interface MonthlyUploadModalProps {
   onClose: () => void;
   existingPeriodIds: string[];
   masterCogs: MasterCogsItem[];
+  includeAutoAdTopup?: boolean;
+  onChangeIncludeAutoAdTopup?: (val: boolean) => void;
   onSavePeriod: (
     period: MonthlyFinancialKPIs,
     updatedMaster: MasterCogsItem[],
@@ -98,12 +104,17 @@ export const MonthlyUploadModal: React.FC<MonthlyUploadModalProps> = ({
   onClose,
   existingPeriodIds,
   masterCogs,
+  includeAutoAdTopup = false,
+  onChangeIncludeAutoAdTopup,
   onSavePeriod,
 }) => {
   const now = new Date();
   const [month, setMonth] = useState<number>(now.getMonth() + 1);
   const [year, setYear] = useState<number>(now.getFullYear());
   const [files, setFiles] = useState<Partial<Record<ReportSlotKey, File>>>({});
+  const [localIncludeAutoAdTopup, setLocalIncludeAutoAdTopup] = useState<boolean>(includeAutoAdTopup);
+  const [incomeQuickPreview, setIncomeQuickPreview] = useState<IncomeBreakdown | null>(null);
+  const [loadingIncomePreview, setLoadingIncomePreview] = useState(false);
 
   const [parsing, setParsing] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -112,6 +123,49 @@ export const MonthlyUploadModal: React.FC<MonthlyUploadModalProps> = ({
   const [parseWarnings, setParseWarnings] = useState<string[]>([]);
   const [parseError, setParseError] = useState<string | null>(null);
   const [conflictPrompt, setConflictPrompt] = useState<string | null>(null);
+
+  useEffect(() => {
+    setLocalIncludeAutoAdTopup(includeAutoAdTopup);
+  }, [includeAutoAdTopup]);
+
+  useEffect(() => {
+    const incomeFile = files.income;
+    if (!incomeFile) {
+      setIncomeQuickPreview(null);
+      return;
+    }
+    let cancelled = false;
+    setLoadingIncomePreview(true);
+    parseIncomeFile(incomeFile, {
+      includeAutoAdTopupInDeductions: localIncludeAutoAdTopup,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        if (res.data) {
+          setIncomeQuickPreview(res.data);
+          if (res.data.detectedPeriodId) {
+            const [yStr, mStr] = res.data.detectedPeriodId.split('-');
+            const yNum = Number(yStr);
+            const mNum = Number(mStr);
+            if (yNum >= 2020 && yNum <= 2035 && mNum >= 1 && mNum <= 12) {
+              setYear(yNum);
+              setMonth(mNum);
+            }
+          }
+        } else {
+          setIncomeQuickPreview(null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setIncomeQuickPreview(null);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingIncomePreview(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [files.income, localIncludeAutoAdTopup]);
 
   const periodId = useMemo(
     () => `${year}-${String(month).padStart(2, '0')}`,
@@ -158,7 +212,7 @@ export const MonthlyUploadModal: React.FC<MonthlyUploadModalProps> = ({
       }
 
       // 2. Income Breakdown
-      let incomeData = {
+      let incomeData: IncomeBreakdown = {
         totalGrossGmv: 0,
         netDisbursedIncome: 0,
         adminFee: 0,
@@ -171,7 +225,9 @@ export const MonthlyUploadModal: React.FC<MonthlyUploadModalProps> = ({
         totalDeductions: 0,
       };
       if (files.income) {
-        const incRes = await parseIncomeFile(files.income);
+        const incRes = await parseIncomeFile(files.income, {
+          includeAutoAdTopupInDeductions: localIncludeAutoAdTopup,
+        });
         warnings.push(...incRes.warnings);
         if (incRes.data) {
           incomeData = incRes.data;
@@ -198,7 +254,7 @@ export const MonthlyUploadModal: React.FC<MonthlyUploadModalProps> = ({
       }
 
       // 4. Ads
-      let ads = {
+      let ads: MonthlyFinancialKPIs['ads'] = {
         impressions: 0,
         clicks: 0,
         ctr: 0,
@@ -208,11 +264,15 @@ export const MonthlyUploadModal: React.FC<MonthlyUploadModalProps> = ({
         cir: 0,
         cpc: 0,
       };
+      let adCampaigns: MonthlyFinancialKPIs['adCampaigns'] = [];
       if (files.ads) {
         const adsRes = await parseAdsFile(files.ads);
         warnings.push(...adsRes.warnings);
         if (adsRes.data) {
           ads = adsRes.data;
+        }
+        if (adsRes.campaigns && adsRes.campaigns.length > 0) {
+          adCampaigns = adsRes.campaigns;
         }
       } else {
         warnings.push('File Iklan Shopee tidak diunggah: biaya & omzet iklan bernilai Rp 0.');
@@ -243,6 +303,9 @@ export const MonthlyUploadModal: React.FC<MonthlyUploadModalProps> = ({
         if (!shopStats.totalBuyers) shopStats.totalBuyers = dailyOverview.buyers;
         if (!shopStats.conversionRate) shopStats.conversionRate = dailyOverview.conversionRate;
       } else if (!files.shopStats) {
+        if (!shopStats.totalOrders && incomeData.orderCount) {
+          shopStats.totalOrders = incomeData.orderCount;
+        }
         warnings.push('File Statistik Toko tidak diunggah: metrik pengunjung & konversi bernilai 0.');
       }
 
@@ -252,7 +315,7 @@ export const MonthlyUploadModal: React.FC<MonthlyUploadModalProps> = ({
         );
       }
 
-      const products: ProductMonthlySale[] = [];
+      let products: ProductMonthlySale[] = [];
       const productTotalGmv = rawProducts.reduce((s, r) => s + r.gmv, 0);
       const baseGmvForFee = incomeData.totalGrossGmv || productTotalGmv || (dailyOverview?.totalGmv ?? 0);
       const feeRate =
@@ -260,33 +323,62 @@ export const MonthlyUploadModal: React.FC<MonthlyUploadModalProps> = ({
           ? incomeData.totalDeductions / baseGmvForFee
           : 0;
 
-      rawProducts.forEach((raw, idx) => {
-        const match = matchProductHpp(raw.sku, raw.parentSku, raw.productName, activeMaster);
-        const totalHpp = Math.round(match.hppUnit * raw.unitsSold);
-        const estFee = Math.round(raw.gmv * feeRate);
-        const netMarginEstimate = raw.gmv - estFee - totalHpp;
-        const marginPercent = raw.gmv > 0 ? (netMarginEstimate / raw.gmv) * 100 : 0;
+      if (rawProducts.length > 0) {
+        rawProducts.forEach((raw, idx) => {
+          const match = matchProductHpp(raw.sku, raw.parentSku, raw.productName, activeMaster);
+          const totalHpp = Math.round(match.hppUnit * raw.unitsSold);
+          const estFee = Math.round(raw.gmv * feeRate);
+          const netMarginEstimate = raw.gmv - estFee - totalHpp;
+          const marginPercent = raw.gmv > 0 ? (netMarginEstimate / raw.gmv) * 100 : 0;
 
-        products.push({
-          id: `${periodId}_${raw.sku || 'ITEM'}_${idx}`,
-          sku: raw.sku,
-          parentSku: raw.parentSku,
-          productName: raw.productName,
-          category: raw.category && raw.category !== 'Umum' ? raw.category : match.category,
-          unitsSold: raw.unitsSold,
-          gmv: raw.gmv,
-          sellingPrice: raw.sellingPrice,
-          views: raw.views,
-          clicks: raw.clicks,
-          cartAdds: raw.cartAdds,
-          conversionRate: raw.conversionRate,
-          hppUnit: match.hppUnit,
-          totalHpp,
-          netMarginEstimate,
-          marginPercent,
-          matchedStatus: match.matchedStatus,
+          products.push({
+            id: `${periodId}_${raw.sku || 'ITEM'}_${idx}`,
+            sku: raw.sku,
+            parentSku: raw.parentSku,
+            productCode: raw.productCode,
+            productName: raw.productName,
+            category: raw.category && raw.category !== 'Umum' ? raw.category : match.category,
+            unitsSold: raw.unitsSold,
+            gmv: raw.gmv,
+            sellingPrice: raw.sellingPrice,
+            views: raw.views,
+            clicks: raw.clicks,
+            cartAdds: raw.cartAdds,
+            conversionRate: raw.conversionRate,
+            hppUnit: match.hppUnit,
+            totalHpp,
+            netMarginEstimate,
+            marginPercent,
+            matchedStatus: match.matchedStatus,
+          });
         });
-      });
+
+        if (incomeData.skuFees && incomeData.skuFees.length > 0) {
+          const mergedIncFees = mergeIncomeSkuFeesIntoProducts(products, incomeData.skuFees);
+          products = mergedIncFees.products;
+        }
+      } else if (incomeData.skuFees && incomeData.skuFees.length > 0) {
+        products = buildProductsFromIncomeSkuFees(incomeData.skuFees, activeMaster, periodId);
+      }
+
+      if (adCampaigns.length > 0 && products.length > 0) {
+        const mergedAds = mergeAdsIntoProducts(products, adCampaigns);
+        adCampaigns = mergedAds.campaigns;
+        products = mergedAds.products.map((p) => {
+          const estFee =
+            p.actualFeeTotal !== undefined && p.actualFeeTotal > 0
+              ? p.actualFeeTotal
+              : Math.round(p.gmv * feeRate);
+          const adSpendShare = p.adSpendShare || 0;
+          const netMarginEstimate = Math.round(p.gmv - estFee - p.totalHpp - adSpendShare);
+          const marginPercent = p.gmv > 0 ? (netMarginEstimate / p.gmv) * 100 : 0;
+          return {
+            ...p,
+            netMarginEstimate,
+            marginPercent,
+          };
+        });
+      }
 
       const totalGmv = incomeData.totalGrossGmv || productTotalGmv || (dailyOverview?.totalGmv ?? 0);
       const netIncome = incomeData.netDisbursedIncome;
@@ -320,6 +412,7 @@ export const MonthlyUploadModal: React.FC<MonthlyUploadModalProps> = ({
         profitMargin: Number(profitMargin.toFixed(2)),
         shopStats,
         ads,
+        adCampaigns: adCampaigns.length > 0 ? adCampaigns : undefined,
         incomeBreakdown: {
           ...incomeData,
           totalGrossGmv: totalGmv,
@@ -505,6 +598,109 @@ export const MonthlyUploadModal: React.FC<MonthlyUploadModalProps> = ({
               );
             })}
           </div>
+
+          {/* Anti Double-Counting Auto Ad Top-up Option */}
+          <div className="bg-slate-50 border border-slate-200/80 rounded-xl px-4 py-3 flex flex-col gap-2">
+            <label className="flex items-start gap-2.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={localIncludeAutoAdTopup}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  setLocalIncludeAutoAdTopup(checked);
+                  onChangeIncludeAutoAdTopup?.(checked);
+                  setParsedPeriod(null);
+                }}
+                className="mt-0.5 rounded border-slate-300 text-teal-600 focus:ring-teal-500 accent-teal-600"
+              />
+              <div>
+                <span className="block text-xs font-semibold text-slate-800">
+                  Sertakan Biaya Isi Saldo Iklan Otomatis ke Potongan Shopee
+                </span>
+                <span className="block text-[11px] text-slate-500 mt-0.5">
+                  Biarkan tidak dicentang jika Anda mengunggah Data Iklan CSV agar top-up saldo iklan otomatis tidak dihitung dua kali (double-count).
+                </span>
+              </div>
+            </label>
+          </div>
+
+          {/* Immediate Laporan Penghasilan Extraction Preview */}
+          {(loadingIncomePreview || incomeQuickPreview) && (
+            <div className="border border-teal-200 bg-teal-50/30 rounded-xl p-3.5 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-bold text-slate-900">
+                  {loadingIncomePreview ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-teal-600" />
+                  ) : (
+                    <CheckCircle2 className="w-3.5 h-3.5 text-teal-600" />
+                  )}
+                  <span>Pratinjau Ekstraksi Laporan Penghasilan</span>
+                </div>
+                {incomeQuickPreview && (
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono tabular-nums text-slate-600">
+                    {incomeQuickPreview.detectedPeriodId && (
+                      <span>
+                        Periode: <strong className="text-teal-700">{incomeQuickPreview.detectedPeriodId}</strong>
+                        {incomeQuickPreview.periodStart && incomeQuickPreview.periodEnd
+                          ? ` (${incomeQuickPreview.periodStart} – ${incomeQuickPreview.periodEnd})`
+                          : ''}
+                      </span>
+                    )}
+                    {incomeQuickPreview.sellerUsername && (
+                      <span>
+                        Toko: <strong className="text-slate-800">{incomeQuickPreview.sellerUsername}</strong>
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {incomeQuickPreview && (
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-[11px]">
+                  <div className="bg-white border border-slate-200/80 rounded-lg px-2.5 py-2">
+                    <span className="block text-slate-500">Harga Asli Produk</span>
+                    <span className="font-mono tabular-nums font-bold text-slate-900">
+                      {formatRupiah(incomeQuickPreview.totalGrossGmv)}
+                    </span>
+                  </div>
+                  <div className="bg-white border border-slate-200/80 rounded-lg px-2.5 py-2">
+                    <span className="block text-slate-500">Potongan Marketplace</span>
+                    <span className="font-mono tabular-nums font-bold text-amber-700">
+                      {formatRupiah(
+                        incomeQuickPreview.marketplaceDeductions ?? incomeQuickPreview.totalDeductions
+                      )}
+                    </span>
+                  </div>
+                  <div className="bg-white border border-slate-200/80 rounded-lg px-2.5 py-2">
+                    <span className="block text-slate-500">Isi Saldo Iklan Otomatis</span>
+                    <span className="font-mono tabular-nums font-bold text-rose-600">
+                      {formatRupiah(incomeQuickPreview.autoAdTopup || 0)}
+                    </span>
+                  </div>
+                  <div className="bg-white border border-slate-200/80 rounded-lg px-2.5 py-2">
+                    <span className="block text-slate-500">Total Dilepas</span>
+                    <span className="font-mono tabular-nums font-bold text-blue-700">
+                      {formatRupiah(
+                        incomeQuickPreview.rawDisbursedIncome ?? incomeQuickPreview.netDisbursedIncome
+                      )}
+                    </span>
+                  </div>
+                  <div className="bg-white border border-slate-200/80 rounded-lg px-2.5 py-2">
+                    <span className="block text-slate-500">Baris Order / SKU</span>
+                    <span className="font-mono tabular-nums font-bold text-slate-900">
+                      {formatNumber(incomeQuickPreview.orderCount || 0)} / {formatNumber(incomeQuickPreview.skuRowCount || 0)}
+                    </span>
+                  </div>
+                  <div className="bg-white border border-slate-200/80 rounded-lg px-2.5 py-2">
+                    <span className="block text-slate-500">Penyesuaian</span>
+                    <span className="font-mono tabular-nums font-bold text-slate-800">
+                      {formatRupiah(incomeQuickPreview.adjustmentNet ?? 0)}
+                    </span>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           {parseError && (
             <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 flex items-start gap-2">

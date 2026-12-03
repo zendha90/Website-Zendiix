@@ -52,7 +52,7 @@ interface DonutSlice {
   barClass: string;
 }
 
-type TableFilterChip = 'all' | 'boncos' | 'low_margin' | 'profit_drop' | 'new_product' | 'loss';
+type TableFilterChip = 'all' | 'with_ads' | 'boncos' | 'low_margin' | 'profit_drop' | 'new_product' | 'loss';
 type InsightTabKey = 'raise_price' | 'discount' | 'boncos';
 type ProductSortKey =
   | 'profit_desc'
@@ -62,6 +62,9 @@ type ProductSortKey =
   | 'conv_desc'
   | 'conv_asc'
   | 'ad_spend_desc'
+  | 'ad_gmv_desc'
+  | 'roas_desc'
+  | 'roas_asc'
   | 'profit_gain_desc'
   | 'profit_drop_desc';
 
@@ -145,13 +148,27 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
     if (!activePeriod) return [];
     const inc = activePeriod.incomeBreakdown;
     const netProfitPositive = Math.max(0, evaluation.effectiveNetProfit);
+    const refundVal = inc.refundAmount || 0;
+    const amsAndCampaign = (inc.amsCommission || 0) + (inc.campaignFee || 0);
+    const taxPph22 = inc.taxPph22 || 0;
+    const autoAdIncluded =
+      settings.includeAutoAdTopupInDeductions && (inc.autoAdTopup || 0) > 0
+        ? inc.autoAdTopup || 0
+        : 0;
+    const pureOtherFees = Math.max(
+      0,
+      (inc.otherFees || 0) - amsAndCampaign - taxPph22
+    );
     const totalOtherFees =
-      (inc.shippingAdjustment || 0) + (inc.sellerVoucher || 0) + (inc.otherFees || 0);
+      (inc.shippingAdjustment || 0) + (inc.sellerVoucher || 0) + pureOtherFees;
     const platformSum =
       (inc.adminFee || 0) +
       (inc.serviceFee || 0) +
       (inc.freeShippingXtra || 0) +
       (inc.cashbackXtra || 0) +
+      amsAndCampaign +
+      taxPph22 +
+      autoAdIncluded +
       totalOtherFees;
     const deductionScale =
       platformSum > 0 && evaluation.effectiveTotalDeductions > 0
@@ -181,22 +198,29 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
         barClass: 'bg-rose-600',
       },
       {
+        id: 'refund_amount',
+        label: 'Pengembalian Dana (Refund)',
+        value: Math.max(0, refundVal),
+        color: '#f43f5e',
+        barClass: 'bg-rose-400',
+      },
+      {
         id: 'admin_fee',
-        label: 'Biaya Administrasi Shopee',
+        label: 'Biaya Platform (Admin & Proses)',
         value: Math.max(0, Math.round((inc.adminFee || 0) * deductionScale)),
         color: '#d97706',
         barClass: 'bg-amber-600',
       },
       {
         id: 'service_fee',
-        label: 'Biaya Layanan & Program',
+        label: 'Biaya Layanan & Promo XTRA',
         value: Math.max(0, Math.round((inc.serviceFee || 0) * deductionScale)),
         color: '#4f46e5',
         barClass: 'bg-indigo-600',
       },
       {
         id: 'xtra_programs',
-        label: 'Gratis Ongkir & Cashback Xtra',
+        label: 'Gratis Ongkir XTRA & Cashback',
         value: Math.max(
           0,
           Math.round(((inc.freeShippingXtra || 0) + (inc.cashbackXtra || 0)) * deductionScale)
@@ -205,14 +229,31 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
         barClass: 'bg-purple-600',
       },
       {
+        id: 'ams_campaign_tax',
+        label: 'Komisi AMS, Kampanye & PPh 22',
+        value: Math.max(
+          0,
+          Math.round((amsAndCampaign + taxPph22) * deductionScale)
+        ),
+        color: '#0284c7',
+        barClass: 'bg-sky-600',
+      },
+      {
+        id: 'auto_ad_topup_included',
+        label: 'Isi Saldo Iklan Otomatis',
+        value: Math.max(0, Math.round(autoAdIncluded * deductionScale)),
+        color: '#db2777',
+        barClass: 'bg-pink-600',
+      },
+      {
         id: 'other_deductions',
-        label: 'Selisih Ongkir, Voucher & Lainnya',
+        label: 'Ongkir Netto, Voucher & Lainnya',
         value: Math.max(0, Math.round(totalOtherFees * deductionScale)),
         color: '#2563eb',
         barClass: 'bg-blue-600',
       },
     ].filter((s) => s.value > 0);
-  }, [activePeriod, evaluation]);
+  }, [activePeriod, evaluation, settings.includeAutoAdTopupInDeductions]);
 
   const totalSliceValue = useMemo(
     () => breakdownSlices.reduce((acc, s) => acc + s.value, 0),
@@ -258,6 +299,7 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
   const chipCounts = useMemo(() => {
     return {
       all: evaluation.products.length,
+      with_ads: evaluation.products.filter((p) => p.effectiveAdSpend > 0).length,
       boncos: evaluation.products.filter((p) => p.isBoncos).length,
       low_margin: evaluation.products.filter((p) => p.isLowMargin).length,
       profit_drop: evaluation.products.filter((p) => p.isProfitDrop).length,
@@ -270,6 +312,7 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
   const filteredProducts = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const list = evaluation.products.filter((p) => {
+      if (filterChip === 'with_ads' && p.effectiveAdSpend <= 0) return false;
       if (filterChip === 'boncos' && !p.isBoncos) return false;
       if (filterChip === 'low_margin' && !p.isLowMargin) return false;
       if (filterChip === 'profit_drop' && !p.isProfitDrop) return false;
@@ -280,7 +323,8 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
       if (
         q &&
         !p.productName.toLowerCase().includes(q) &&
-        !p.sku.toLowerCase().includes(q)
+        !p.sku.toLowerCase().includes(q) &&
+        !(p.productCode || '').toLowerCase().includes(q)
       ) {
         return false;
       }
@@ -301,6 +345,12 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
           return a.effectiveConversionPct - b.effectiveConversionPct;
         case 'ad_spend_desc':
           return b.effectiveAdSpend - a.effectiveAdSpend;
+        case 'ad_gmv_desc':
+          return (b.adRevenue || 0) - (a.adRevenue || 0);
+        case 'roas_desc':
+          return b.effectiveRoas - a.effectiveRoas;
+        case 'roas_asc':
+          return (a.effectiveAdSpend > 0 ? a.effectiveRoas : Infinity) - (b.effectiveAdSpend > 0 ? b.effectiveRoas : Infinity);
         case 'profit_gain_desc':
           return (b.profitDelta ?? -Infinity) - (a.profitDelta ?? -Infinity);
         case 'profit_drop_desc':
@@ -357,6 +407,7 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
     if (!activePeriod) return;
     const headers = [
       'SKU',
+      'Kode Produk',
       'Nama Produk',
       'Kategori',
       'Terjual (Unit)',
@@ -367,6 +418,9 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
       'Biaya Iklan',
       'Omzet Iklan',
       'ROAS',
+      'ACOS (%)',
+      'Klik Iklan',
+      'Konversi Iklan',
       'Net Profit',
       'Margin (%)',
       'Views',
@@ -384,6 +438,7 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
     const rows = filteredProducts.map((p) =>
       [
         p.sku,
+        p.productCode || p.parentSku,
         p.productName,
         p.category,
         p.unitsSold,
@@ -394,6 +449,9 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
         p.effectiveAdSpend,
         p.adRevenue ?? 0,
         p.effectiveRoas.toFixed(2),
+        (p.adAcos ?? 0).toFixed(2),
+        p.adClicks ?? 0,
+        p.adConversions ?? 0,
         p.effectiveNetProfit,
         p.effectiveMarginPct.toFixed(2),
         p.views ?? 0,
@@ -440,14 +498,18 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
     );
   }
 
+  const refundAmt = activePeriod.incomeBreakdown.refundAmount || 0;
   const effectiveNetIncome = Math.max(
     0,
-    activePeriod.totalGmv - evaluation.effectiveTotalDeductions
+    activePeriod.totalGmv - refundAmt - evaluation.effectiveTotalDeductions
   );
+  const prevRefundAmt = previousPeriod?.incomeBreakdown.refundAmount || 0;
   const prevEffectiveNetIncome = previousPeriod
     ? Math.max(
         0,
-        previousPeriod.totalGmv - (prevEvaluation?.effectiveTotalDeductions ?? previousPeriod.totalDeductions)
+        previousPeriod.totalGmv -
+          prevRefundAmt -
+          (prevEvaluation?.effectiveTotalDeductions ?? previousPeriod.totalDeductions)
       )
     : undefined;
 
@@ -465,9 +527,12 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
       title: 'Penghasilan Bersih (Dilepas)',
       value: formatRupiah(effectiveNetIncome),
       subtext:
-        activePeriod.totalGmv > 0
-          ? `${formatPercent((effectiveNetIncome / activePeriod.totalGmv) * 100, 1)} dari GMV`
-          : 'Dari laporan Income Shopee',
+        (activePeriod.incomeBreakdown.autoAdTopup || 0) > 0 &&
+        !settings.includeAutoAdTopupInDeductions
+          ? `Dilepas ${formatCompactRupiah(activePeriod.incomeBreakdown.rawDisbursedIncome ?? effectiveNetIncome)} + Auto Top-Up`
+          : activePeriod.totalGmv > 0
+            ? `${formatPercent((effectiveNetIncome / activePeriod.totalGmv) * 100, 1)} dari GMV`
+            : 'Dari laporan Income Shopee',
       delta: computeDelta(effectiveNetIncome, prevEffectiveNetIncome),
       invertColor: false,
     },
@@ -1250,6 +1315,194 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
               </p>
             </div>
           </div>
+
+          {/* Extended Shopee Laporan Penghasilan Audit Details */}
+          {(() => {
+            const inc = activePeriod.incomeBreakdown;
+            const hasExtendedIncome =
+              (inc.autoAdTopup || 0) > 0 ||
+              (inc.amsCommission || 0) > 0 ||
+              (inc.taxPph22 || 0) > 0 ||
+              (inc.platformAdminFee || 0) > 0 ||
+              (inc.adjustmentTotal || 0) > 0 ||
+              (inc.paymentMethodBreakdown?.length || 0) > 0 ||
+              (inc.courierBreakdown?.length || 0) > 0;
+            if (!hasExtendedIncome) return null;
+
+            return (
+              <div className="mt-5 pt-4 border-t border-slate-100 space-y-4">
+                {/* Separated Auto Ad Top-up & Disbursed Reconciliation */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                  {(inc.autoAdTopup || 0) > 0 && (
+                    <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2.5 flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="font-semibold text-slate-800">
+                          Isi Saldo Iklan Otomatis
+                        </p>
+                        <p className="text-[11px] text-slate-500">
+                          {settings.includeAutoAdTopupInDeductions
+                            ? 'Disertakan ke Total Potongan Shopee'
+                            : 'Dipisahkan agar tidak double-count dengan Biaya Iklan'}
+                        </p>
+                      </div>
+                      <span className="font-mono tabular-nums font-bold text-rose-600 shrink-0">
+                        {formatRupiah(inc.autoAdTopup || 0)}
+                      </span>
+                    </div>
+                  )}
+
+                  {(inc.rawDisbursedIncome || 0) > 0 && (
+                    <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2.5 flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="font-semibold text-slate-800">
+                          Total Dilepas Shopee (Rekening)
+                        </p>
+                        <p className="text-[11px] text-slate-500">
+                          {inc.sellerUsername ? `Akun: ${inc.sellerUsername}` : 'Sesuai baris 3. Total yang Dilepas'}
+                        </p>
+                      </div>
+                      <span className="font-mono tabular-nums font-bold text-blue-700 shrink-0">
+                        {formatRupiah(inc.rawDisbursedIncome || 0)}
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                {/* Exact Itemized Shopee Fees */}
+                {((inc.platformAdminFee || 0) > 0 ||
+                  (inc.platformProcessFee || 0) > 0 ||
+                  (inc.amsCommission || 0) > 0 ||
+                  (inc.taxPph22 || 0) > 0) && (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-2 text-[11px] bg-slate-50/50 border border-slate-200/70 rounded-lg p-3">
+                    {(inc.platformAdminFee || 0) > 0 && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-500">Biaya Admin</span>
+                        <span className="font-mono tabular-nums font-semibold text-slate-800">
+                          {formatRupiah(inc.platformAdminFee || 0)}
+                        </span>
+                      </div>
+                    )}
+                    {(inc.platformProcessFee || 0) > 0 && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-500">Biaya Proses</span>
+                        <span className="font-mono tabular-nums font-semibold text-slate-800">
+                          {formatRupiah(inc.platformProcessFee || 0)}
+                        </span>
+                      </div>
+                    )}
+                    {(inc.freeShippingXtra || 0) > 0 && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-500">Gratis Ongkir XTRA</span>
+                        <span className="font-mono tabular-nums font-semibold text-slate-800">
+                          {formatRupiah(inc.freeShippingXtra)}
+                        </span>
+                      </div>
+                    )}
+                    {(inc.serviceFee || 0) > 0 && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-500">Layanan Promo XTRA</span>
+                        <span className="font-mono tabular-nums font-semibold text-slate-800">
+                          {formatRupiah(inc.serviceFee)}
+                        </span>
+                      </div>
+                    )}
+                    {(inc.amsCommission || 0) > 0 && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-500">Komisi AMS</span>
+                        <span className="font-mono tabular-nums font-semibold text-slate-800">
+                          {formatRupiah(inc.amsCommission || 0)}
+                        </span>
+                      </div>
+                    )}
+                    {(inc.taxPph22 || 0) > 0 && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-500">Pajak PPh 22</span>
+                        <span className="font-mono tabular-nums font-semibold text-slate-800">
+                          {formatRupiah(inc.taxPph22 || 0)}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Block 2: Ringkasan Penyesuaian */}
+                {((inc.adjustmentTotal || 0) > 0 || (inc.adjustments?.length || 0) > 0) && (
+                  <div className="border border-amber-200/80 bg-amber-50/40 rounded-lg p-3 space-y-2 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-amber-900">
+                        Ringkasan Penyesuaian ({inc.adjustments?.length || 0} transaksi)
+                      </span>
+                      <span className="font-mono tabular-nums font-bold text-rose-700">
+                        {formatRupiah(inc.adjustmentNet ?? -(inc.adjustmentTotal || 0))}
+                      </span>
+                    </div>
+                    {inc.adjustments && inc.adjustments.length > 0 && (
+                      <div className="space-y-1 text-[11px] text-slate-700 max-h-28 overflow-y-auto">
+                        {inc.adjustments.map((adj, idx) => (
+                          <div
+                            key={`${adj.orderNo}_${idx}`}
+                            className="flex items-center justify-between gap-2 border-t border-amber-200/50 pt-1"
+                          >
+                            <span className="truncate">
+                              <span className="font-mono text-slate-500 mr-1.5">{adj.date}</span>
+                              {adj.type}
+                              {adj.orderNo ? (
+                                <span className="font-mono text-slate-500 ml-1.5">#{adj.orderNo}</span>
+                              ) : null}
+                            </span>
+                            <span className="font-mono tabular-nums font-semibold text-rose-700 shrink-0">
+                              {formatRupiah(adj.amount)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Block 5 Order Distributions: Payment Method & Courier */}
+                {((inc.paymentMethodBreakdown?.length || 0) > 0 ||
+                  (inc.courierBreakdown?.length || 0) > 0) && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[11px]">
+                    {inc.paymentMethodBreakdown && inc.paymentMethodBreakdown.length > 0 && (
+                      <div className="border border-slate-200/70 rounded-lg p-2.5 space-y-1.5">
+                        <p className="font-semibold text-slate-700">
+                          Metode Pembayaran ({formatNumber(inc.orderCount || 0)} order)
+                        </p>
+                        <div className="space-y-1 max-h-24 overflow-y-auto">
+                          {inc.paymentMethodBreakdown.slice(0, 5).map((pm) => (
+                            <div key={pm.method} className="flex items-center justify-between gap-2">
+                              <span className="text-slate-600 truncate">{pm.method}</span>
+                              <span className="font-mono tabular-nums text-slate-900 font-semibold shrink-0">
+                                {formatNumber(pm.orderCount)}x
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    {inc.courierBreakdown && inc.courierBreakdown.length > 0 && (
+                      <div className="border border-slate-200/70 rounded-lg p-2.5 space-y-1.5">
+                        <p className="font-semibold text-slate-700">
+                          Kurir Pengiriman ({formatNumber(inc.orderCount || 0)} order)
+                        </p>
+                        <div className="space-y-1 max-h-24 overflow-y-auto">
+                          {inc.courierBreakdown.slice(0, 5).map((cr) => (
+                            <div key={cr.courier} className="flex items-center justify-between gap-2">
+                              <span className="text-slate-600 truncate">{cr.courier}</span>
+                              <span className="font-mono tabular-nums text-slate-900 font-semibold shrink-0">
+                                {formatNumber(cr.orderCount)}x
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
         </div>
       </div>
 
@@ -1643,7 +1896,12 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
               Performa &amp; Profitabilitas Semua Produk ({filteredProducts.length} SKU)
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Klik baris mana saja untuk membuka laci unit economics, perbandingan MoM, dan edit HPP cepat.
+              Klik baris mana saja untuk membuka laci unit economics, detail iklan produk, perbandingan MoM, dan edit HPP cepat.
+              {(activePeriod.ads.autoAdSpend || 0) > 0 && (
+                <span>
+                  {' '}Catatan: {formatRupiah(activePeriod.ads.autoAdSpend || 0)} Iklan Produk Otomatis dicatat di level toko.
+                </span>
+              )}
             </p>
           </div>
 
@@ -1671,6 +1929,7 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
           {(
             [
               { id: 'all', label: 'Semua', count: chipCounts.all },
+              { id: 'with_ads', label: 'Beriklan', count: chipCounts.with_ads },
               { id: 'boncos', label: 'Iklan boncos', count: chipCounts.boncos },
               { id: 'low_margin', label: 'Margin tipis', count: chipCounts.low_margin },
               { id: 'profit_drop', label: 'Profit turun', count: chipCounts.profit_drop },
@@ -1711,7 +1970,7 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Cari nama produk atau SKU..."
+              placeholder="Cari nama produk, SKU, atau Kode Produk..."
               className="w-full pl-9 pr-3 py-2 rounded-lg border border-slate-200 bg-white text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-teal-500/20 focus:border-teal-600"
             />
           </div>
@@ -1744,6 +2003,9 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
               <option value="conv_desc">Urutkan: Konversi Tertinggi</option>
               <option value="conv_asc">Urutkan: Konversi Terendah</option>
               <option value="ad_spend_desc">Urutkan: Spend Iklan Tertinggi</option>
+              <option value="ad_gmv_desc">Urutkan: Omzet Iklan Tertinggi</option>
+              <option value="roas_desc">Urutkan: ROAS Tertinggi</option>
+              <option value="roas_asc">Urutkan: ROAS Terendah (Beriklan)</option>
               <option value="profit_gain_desc">Urutkan: Tren Profit Naik Terbesar</option>
               <option value="profit_drop_desc">Urutkan: Profit Drop Terbesar</option>
             </select>
@@ -1776,6 +2038,12 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
                     <div className="font-semibold text-slate-900 truncate">{prod.productName}</div>
                     <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 mt-0.5 text-[11px] text-slate-500">
                       <span className="font-mono">{prod.sku}</span>
+                      {prod.productCode && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono">{prod.productCode}</span>
+                        </>
+                      )}
                       <span aria-hidden="true">·</span>
                       <span>{prod.category}</span>
                       {prod.isBoncos && (
@@ -1814,20 +2082,30 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
                     </span>
                   </td>
                   <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
-                    <span className="text-slate-700">
-                      {prod.effectiveAdSpend > 0
-                        ? formatCompactRupiah(prod.effectiveAdSpend)
-                        : '—'}
-                    </span>
-                    <span
-                      className={`block text-[11px] ${
-                        prod.isBoncos ? 'text-rose-600 font-semibold' : 'text-slate-400'
-                      }`}
-                    >
-                      {prod.effectiveAdSpend > 0
-                        ? `${prod.effectiveRoas.toFixed(2)}x ROAS`
-                        : 'Organik'}
-                    </span>
+                    {prod.effectiveAdSpend > 0 ? (
+                      <>
+                        <span className="font-semibold text-rose-600">
+                          {formatCompactRupiah(prod.effectiveAdSpend)}
+                        </span>
+                        <span className="text-slate-400 mx-1">·</span>
+                        <span
+                          className={`font-semibold ${
+                            prod.isBoncos ? 'text-rose-600' : 'text-teal-700'
+                          }`}
+                        >
+                          {prod.effectiveRoas.toFixed(2).replace('.', ',')}x
+                        </span>
+                        <span className="block text-[11px] text-slate-500">
+                          Omzet {formatCompactRupiah(prod.adRevenue || 0)}
+                          {prod.adAcos ? ` · ACOS ${formatPercent(prod.adAcos, 1)}` : ''}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="text-slate-400">—</span>
+                        <span className="block text-[11px] text-slate-400">Organik</span>
+                      </>
+                    )}
                   </td>
                   <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
                     <span className="font-semibold text-slate-800">
@@ -1997,6 +2275,65 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
                   );
                 })()}
               </div>
+
+              {(selectedProduct.effectiveAdSpend > 0 || (selectedProduct.adImpressions || 0) > 0) && (
+                <div className="rounded-xl border border-slate-200 p-4 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                      Performa Iklan Produk Ini
+                    </h4>
+                    <span className="text-[11px] font-semibold text-slate-600">
+                      {selectedProduct.adCampaignStatus || 'Berjalan'}
+                      {selectedProduct.adBiddingMode ? ` · ${selectedProduct.adBiddingMode}` : ''}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2 text-xs font-mono tabular-nums">
+                    <div className="p-2 rounded-lg bg-slate-50">
+                      <p className="font-sans text-[11px] text-slate-500">Biaya Iklan</p>
+                      <p className="font-bold text-rose-600 mt-0.5">
+                        {formatRupiah(selectedProduct.effectiveAdSpend)}
+                      </p>
+                    </div>
+                    <div className="p-2 rounded-lg bg-slate-50">
+                      <p className="font-sans text-[11px] text-slate-500">Omzet Iklan</p>
+                      <p className="font-bold text-teal-700 mt-0.5">
+                        {formatRupiah(selectedProduct.adRevenue || 0)}
+                      </p>
+                    </div>
+                    <div className="p-2 rounded-lg bg-slate-50">
+                      <p className="font-sans text-[11px] text-slate-500">ACOS / Direct ROAS</p>
+                      <p className="font-semibold text-slate-900 mt-0.5">
+                        {formatPercent(selectedProduct.adAcos || 0, 1)} · {(selectedProduct.adDirectRoas || 0).toFixed(2)}x
+                      </p>
+                    </div>
+                    <div className="p-2 rounded-lg bg-slate-50">
+                      <p className="font-sans text-[11px] text-slate-500">Dilihat / Klik</p>
+                      <p className="font-semibold text-slate-900 mt-0.5">
+                        {formatNumber(selectedProduct.adImpressions || 0)} / {formatNumber(selectedProduct.adClicks || 0)}
+                      </p>
+                    </div>
+                    <div className="p-2 rounded-lg bg-slate-50">
+                      <p className="font-sans text-[11px] text-slate-500">CTR / CR Iklan</p>
+                      <p className="font-semibold text-slate-900 mt-0.5">
+                        {formatPercent(selectedProduct.adCtr || 0, 2)} / {formatPercent(selectedProduct.adConversionRate || 0, 1)}
+                      </p>
+                    </div>
+                    <div className="p-2 rounded-lg bg-slate-50">
+                      <p className="font-sans text-[11px] text-slate-500">Konv / Terjual</p>
+                      <p className="font-semibold text-slate-900 mt-0.5">
+                        {formatNumber(selectedProduct.adConversions || 0)} / {formatNumber(selectedProduct.adUnitsSold || 0)} pcs
+                      </p>
+                    </div>
+                  </div>
+                  {(selectedProduct.adDirectGmv || selectedProduct.adVoucheredSales || selectedProduct.adCartAdds) ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-[11px] text-slate-500 font-mono tabular-nums">
+                      <span>Keranjang Iklan: {formatNumber(selectedProduct.adCartAdds || 0)}</span>
+                      <span>Langsung: {formatCompactRupiah(selectedProduct.adDirectGmv || 0)}</span>
+                      <span>Vouchered: {formatCompactRupiah(selectedProduct.adVoucheredSales || 0)}</span>
+                    </div>
+                  ) : null}
+                </div>
+              )}
 
               {/* Quick Edit HPP */}
               <div className="rounded-xl border border-slate-200 p-4 space-y-2">

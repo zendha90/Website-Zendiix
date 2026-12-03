@@ -5,8 +5,8 @@ import path from 'path';
 import fs from 'fs';
 import { v4 as uuidv4 } from 'uuid';
 import { db } from './src/db';
-import { products, incomingGoods, sales, salesDs, iklan, weeklySales, storefrontBanners, settings, reviews } from './src/db/schema';
-import { eq, desc, sql, and, ne, inArray } from 'drizzle-orm';
+import { products, incomingGoods, sales, salesDs, iklan, weeklySales, storefrontBanners, settings, reviews, shopeeAnalyticsPeriods, shopeeAnalyticsMasterCogs } from './src/db/schema';
+import { eq, desc, sql, and, ne, inArray, notInArray } from 'drizzle-orm';
 import { GoogleGenAI, Type } from '@google/genai';
 
 // Global process listeners to prevent unhandled rejection crashes (essential for low max_user_connections database issues)
@@ -381,6 +381,11 @@ const app = express();
     } catch (e) {}
     try {
       await db.execute(sql`ALTER TABLE reviews ADD COLUMN is_pinned TINYINT(1) DEFAULT 0 NULL`);
+    } catch (e) {}
+
+    // Ensure Shopee Analytics MySQL tables exist
+    try {
+      await ensureShopeeAnalyticsTables();
     } catch (e) {}
 
     // Performance Indexes: Accelerate ORDER BY and lookups for large tables (e.g. sales 48k rows)
@@ -2366,8 +2371,49 @@ FROM products p;
   });
 
   // ============================================================================
-  // SHOPEE ANALYTICS BACKEND API & GEMINI AI INSIGHTS ROUTES
+  // SHOPEE ANALYTICS BACKEND API & MYSQL PERSISTENCE ROUTES
   // ============================================================================
+  let shopeeTablesEnsured = false;
+  async function ensureShopeeAnalyticsTables() {
+    if (shopeeTablesEnsured || !isDbOnline) return;
+    await executeWithRetry(async () => {
+      await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS shopee_analytics_periods (
+          period_id VARCHAR(32) PRIMARY KEY,
+          month INT NOT NULL,
+          year INT NOT NULL,
+          label VARCHAR(120) NOT NULL,
+          total_gmv DOUBLE NOT NULL,
+          net_income DOUBLE NOT NULL,
+          total_deductions DOUBLE NOT NULL,
+          total_cogs DOUBLE NOT NULL,
+          ad_spend DOUBLE NOT NULL,
+          net_profit DOUBLE NOT NULL,
+          roas DOUBLE NOT NULL,
+          profit_margin DOUBLE NOT NULL,
+          payload_json LONGTEXT NOT NULL,
+          updated_at VARCHAR(64) NOT NULL
+        )
+      `);
+      await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS shopee_analytics_master_cogs (
+          id VARCHAR(255) PRIMARY KEY,
+          sku VARCHAR(255) NOT NULL,
+          parent_sku VARCHAR(255) NOT NULL,
+          product_name VARCHAR(500) NOT NULL,
+          category VARCHAR(255) NOT NULL,
+          selling_price DOUBLE DEFAULT 0,
+          hpp DOUBLE DEFAULT 0,
+          updated_at VARCHAR(64) NOT NULL
+        )
+      `);
+      try {
+        await db.execute(sql`ALTER TABLE shopee_analytics_periods MODIFY COLUMN payload_json LONGTEXT NOT NULL`);
+      } catch (_alterErr) {}
+    }, 1, 400);
+    shopeeTablesEnsured = true;
+  }
+
   function ensureShopeeAnalyticsStore() {
     if (!fallbackData.shopeeAnalytics || typeof fallbackData.shopeeAnalytics !== 'object') {
       fallbackData.shopeeAnalytics = { periods: [], masterCogs: [] };
@@ -2381,15 +2427,92 @@ FROM products p;
     return fallbackData.shopeeAnalytics;
   }
 
-  app.get('/api/shopee-analytics/periods', (_req, res) => {
+  function buildShopeePeriodDbValues(record: any) {
+    return {
+      periodId: String(record.periodId),
+      month: Math.round(Number(record.month) || 1),
+      year: Math.round(Number(record.year) || new Date().getFullYear()),
+      label: String(record.label || record.periodId).slice(0, 120),
+      totalGmv: Number(record.totalGmv) || 0,
+      netIncome: Number(record.netIncome) || 0,
+      totalDeductions: Number(record.totalDeductions) || 0,
+      totalCogs: Number(record.totalCogs) || 0,
+      adSpend: Number(record.adSpend) || 0,
+      netProfit: Number(record.netProfit) || 0,
+      roas: Number(record.roas) || 0,
+      profitMargin: Number(record.profitMargin) || 0,
+      payloadJson: JSON.stringify(record),
+      updatedAt: String(record.updatedAt || new Date().toISOString()),
+    };
+  }
+
+  app.get('/api/shopee-analytics/periods', async (_req, res) => {
     const store = ensureShopeeAnalyticsStore();
+    try {
+      if (isDbOnline) {
+        await ensureShopeeAnalyticsTables();
+        const rows = await getCached(
+          'shopee_analytics_periods',
+          () => db.select().from(shopeeAnalyticsPeriods),
+          30000
+        );
+
+        let periodsList = rows
+          .map((r: any) => {
+            try {
+              return JSON.parse(r.payloadJson);
+            } catch {
+              return {
+                periodId: r.periodId,
+                month: r.month,
+                year: r.year,
+                label: r.label,
+                totalGmv: r.totalGmv,
+                netIncome: r.netIncome,
+                totalDeductions: r.totalDeductions,
+                totalCogs: r.totalCogs,
+                adSpend: r.adSpend,
+                netProfit: r.netProfit,
+                roas: r.roas,
+                profitMargin: r.profitMargin,
+                products: [],
+                updatedAt: r.updatedAt,
+                source: 'backend',
+              };
+            }
+          })
+          .sort((a: any, b: any) => String(a.periodId || '').localeCompare(String(b.periodId || '')));
+
+        // One-time auto-seed from fallback_db.json if MySQL table is empty
+        if (periodsList.length === 0 && store.periods.length > 0) {
+          for (const fp of store.periods) {
+            if (!fp?.periodId) continue;
+            const vals = buildShopeePeriodDbValues({ ...fp, source: 'backend' });
+            await db
+              .insert(shopeeAnalyticsPeriods)
+              .values(vals)
+              .onDuplicateKeyUpdate({ set: vals });
+          }
+          clearCache('shopee_analytics_periods');
+          periodsList = [...store.periods].sort((a: any, b: any) =>
+            String(a.periodId || '').localeCompare(String(b.periodId || ''))
+          );
+        }
+
+        return res.json({ periods: periodsList, count: periodsList.length, storage: 'mysql' });
+      }
+    } catch (err: any) {
+      console.error('[Shopee Analytics MySQL GET periods error]', err?.message || err);
+      tripDbCircuit(`Shopee Analytics GET periods failed: ${err?.message || err}`, err);
+    }
+
     const sorted = [...store.periods].sort((a: any, b: any) =>
       String(a.periodId || '').localeCompare(String(b.periodId || ''))
     );
-    res.json({ periods: sorted, count: sorted.length });
+    return res.json({ periods: sorted, count: sorted.length, storage: 'fallback' });
   });
 
-  const handleImportShopeePeriod = (req: express.Request, res: express.Response) => {
+  const handleImportShopeePeriod = async (req: express.Request, res: express.Response) => {
     const store = ensureShopeeAnalyticsStore();
     const body = req.body || {};
     const incomingPeriod = body.period || body;
@@ -2402,8 +2525,80 @@ FROM products p;
     }
 
     const periodId = String(incomingPeriod.periodId).trim();
-    const existingIdx = store.periods.findIndex((p: any) => p.periodId === periodId);
+    const record = {
+      ...incomingPeriod,
+      periodId,
+      source: 'backend',
+      updatedAt: new Date().toISOString(),
+    };
 
+    if (isDbOnline) {
+      try {
+        await ensureShopeeAnalyticsTables();
+        const existingRows = await executeWithRetry(() =>
+          db
+            .select({ periodId: shopeeAnalyticsPeriods.periodId })
+            .from(shopeeAnalyticsPeriods)
+            .where(eq(shopeeAnalyticsPeriods.periodId, periodId))
+            .limit(1)
+        );
+        const alreadyExists = existingRows.length > 0;
+        if (alreadyExists && !overwrite) {
+          return res.status(409).json({
+            code: 'DUPLICATE_PERIOD',
+            error: `Periode ${periodId} sudah tersimpan di MySQL. Konfirmasi overwrite untuk menimpa data.`,
+            periodId,
+          });
+        }
+
+        const vals = buildShopeePeriodDbValues(record);
+        await Promise.race([
+          executeWithRetry(() =>
+            db
+              .insert(shopeeAnalyticsPeriods)
+              .values(vals)
+              .onDuplicateKeyUpdate({
+                set: {
+                  month: vals.month,
+                  year: vals.year,
+                  label: vals.label,
+                  totalGmv: vals.totalGmv,
+                  netIncome: vals.netIncome,
+                  totalDeductions: vals.totalDeductions,
+                  totalCogs: vals.totalCogs,
+                  adSpend: vals.adSpend,
+                  netProfit: vals.netProfit,
+                  roas: vals.roas,
+                  profitMargin: vals.profitMargin,
+                  payloadJson: vals.payloadJson,
+                  updatedAt: vals.updatedAt,
+                },
+              })
+          ),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('MySQL period upsert timed out')), 10000)),
+        ]);
+
+        clearCache('shopee_analytics_periods');
+
+        // Keep fallback_db.json in sync as backup
+        const fbIdx = store.periods.findIndex((p: any) => p.periodId === periodId);
+        if (fbIdx >= 0) store.periods[fbIdx] = record;
+        else store.periods.push(record);
+        saveFallbackData();
+
+        return res.status(alreadyExists ? 200 : 201).json({
+          ok: true,
+          overwritten: alreadyExists,
+          storage: 'mysql',
+          period: record,
+        });
+      } catch (err: any) {
+        console.error('[Shopee Analytics MySQL import period error]', err?.message || err);
+        tripDbCircuit(`Shopee Analytics import period failed: ${err?.message || err}`, err);
+      }
+    }
+
+    const existingIdx = store.periods.findIndex((p: any) => p.periodId === periodId);
     if (existingIdx >= 0 && !overwrite) {
       return res.status(409).json({
         code: 'DUPLICATE_PERIOD',
@@ -2411,13 +2606,6 @@ FROM products p;
         periodId,
       });
     }
-
-    const record = {
-      ...incomingPeriod,
-      periodId,
-      source: 'backend',
-      updatedAt: new Date().toISOString(),
-    };
 
     if (existingIdx >= 0) {
       store.periods[existingIdx] = record;
@@ -2429,6 +2617,7 @@ FROM products p;
     return res.status(existingIdx >= 0 ? 200 : 201).json({
       ok: true,
       overwritten: existingIdx >= 0,
+      storage: 'fallback',
       period: record,
     });
   };
@@ -2436,24 +2625,102 @@ FROM products p;
   app.post('/api/shopee-analytics/periods/import', handleImportShopeePeriod);
   app.post('/api/shopee-analytics/reports/monthly-upload', handleImportShopeePeriod);
 
-  app.delete('/api/shopee-analytics/periods/:periodId', (req, res) => {
+  app.delete('/api/shopee-analytics/periods/:periodId', async (req, res) => {
     const store = ensureShopeeAnalyticsStore();
     const periodId = decodeURIComponent(String(req.params.periodId || '')).trim();
+    let deletedInDb = false;
+
+    if (isDbOnline) {
+      try {
+        await ensureShopeeAnalyticsTables();
+        const existingRows = await executeWithRetry(() =>
+          db
+            .select({ periodId: shopeeAnalyticsPeriods.periodId })
+            .from(shopeeAnalyticsPeriods)
+            .where(eq(shopeeAnalyticsPeriods.periodId, periodId))
+            .limit(1)
+        );
+        if (existingRows.length > 0) {
+          await runDbWrite(() =>
+            db.delete(shopeeAnalyticsPeriods).where(eq(shopeeAnalyticsPeriods.periodId, periodId))
+          );
+          deletedInDb = true;
+          clearCache('shopee_analytics_periods');
+        }
+      } catch (err: any) {
+        console.error('[Shopee Analytics MySQL DELETE period error]', err?.message || err);
+        tripDbCircuit(`Shopee Analytics DELETE period failed: ${err?.message || err}`, err);
+      }
+    }
+
     const before = store.periods.length;
     store.periods = store.periods.filter((p: any) => p.periodId !== periodId);
-    if (store.periods.length === before) {
+    const deletedInFallback = store.periods.length < before;
+    if (deletedInFallback) {
+      saveFallbackData();
+    }
+
+    if (!deletedInDb && !deletedInFallback) {
       return res.status(404).json({ error: `Periode ${periodId} tidak ditemukan.` });
     }
-    saveFallbackData();
-    return res.json({ ok: true, deletedPeriodId: periodId });
+    return res.json({
+      ok: true,
+      deletedPeriodId: periodId,
+      storage: deletedInDb ? 'mysql' : 'fallback',
+    });
   });
 
-  app.get('/api/shopee-analytics/master-cogs', (_req, res) => {
+  app.get('/api/shopee-analytics/master-cogs', async (_req, res) => {
     const store = ensureShopeeAnalyticsStore();
-    res.json({ masterCogs: store.masterCogs, count: store.masterCogs.length });
+    try {
+      if (isDbOnline) {
+        await ensureShopeeAnalyticsTables();
+        let rows = await getCached(
+          'shopee_analytics_master_cogs',
+          () => db.select().from(shopeeAnalyticsMasterCogs),
+          30000
+        );
+
+        // One-time auto-seed from fallback_db.json if MySQL table is empty
+        if (rows.length === 0 && store.masterCogs.length > 0) {
+          const chunkSize = 200;
+          for (let i = 0; i < store.masterCogs.length; i += chunkSize) {
+            const batch = store.masterCogs.slice(i, i + chunkSize).map((item: any) => ({
+              id: String(item.id || item.sku || item.productName).toUpperCase(),
+              sku: String(item.sku || item.id || '').trim(),
+              parentSku: String(item.parentSku || item.sku || '').trim(),
+              productName: String(item.productName || item.sku || '').trim().slice(0, 500),
+              category: String(item.category || 'Umum').trim(),
+              sellingPrice: Math.max(0, Math.round(Number(item.sellingPrice) || 0)),
+              hpp: Math.max(0, Math.round(Number(item.hpp) || 0)),
+              updatedAt: String(item.updatedAt || new Date().toISOString()),
+            }));
+            for (const row of batch) {
+              await db
+                .insert(shopeeAnalyticsMasterCogs)
+                .values(row)
+                .onDuplicateKeyUpdate({ set: row });
+            }
+          }
+          clearCache('shopee_analytics_master_cogs');
+          rows = store.masterCogs;
+        }
+
+        return res.json({ masterCogs: rows, count: rows.length, storage: 'mysql' });
+      }
+    } catch (err: any) {
+      console.error('[Shopee Analytics MySQL GET master-cogs error]', err?.message || err);
+      tripDbCircuit(`Shopee Analytics GET master-cogs failed: ${err?.message || err}`, err);
+    }
+
+    return res.json({
+      masterCogs: store.masterCogs,
+      count: store.masterCogs.length,
+      storage: 'fallback',
+    });
   });
 
-  app.put('/api/shopee-analytics/master-cogs/sync', (req, res) => {
+  app.put('/api/shopee-analytics/master-cogs/sync', async (req, res) => {
     const store = ensureShopeeAnalyticsStore();
     const items = Array.isArray(req.body?.items)
       ? req.body.items
@@ -2465,33 +2732,84 @@ FROM products p;
       return res.status(400).json({ error: 'Payload master-cogs tidak valid: array items diperlukan.' });
     }
 
-    const sanitized = items
-      .filter((item: any) => item && (item.sku || item.productName))
-      .map((item: any) => ({
-        id: String(item.id || item.sku || item.productName).toUpperCase(),
-        sku: String(item.sku || item.id || '').trim(),
-        parentSku: String(item.parentSku || item.sku || '').trim(),
-        productName: String(item.productName || item.sku || '').trim(),
-        category: String(item.category || 'Umum').trim(),
+    const sanitizedMap = new Map<string, any>();
+    for (const item of items) {
+      if (!item || (!item.sku && !item.productName)) continue;
+      const id = String(item.id || item.sku || item.productName).toUpperCase().slice(0, 255);
+      sanitizedMap.set(id, {
+        id,
+        sku: String(item.sku || item.id || '').trim().slice(0, 255),
+        parentSku: String(item.parentSku || item.sku || '').trim().slice(0, 255),
+        productName: String(item.productName || item.sku || '').trim().slice(0, 500),
+        category: String(item.category || 'Umum').trim().slice(0, 255),
         sellingPrice: Math.max(0, Math.round(Number(item.sellingPrice) || 0)),
         hpp: Math.max(0, Math.round(Number(item.hpp) || 0)),
         updatedAt: String(item.updatedAt || new Date().toISOString()),
-      }));
+      });
+    }
+    const sanitized = Array.from(sanitizedMap.values());
+
+    let savedToMysql = false;
+    if (isDbOnline) {
+      try {
+        await ensureShopeeAnalyticsTables();
+        await Promise.race([
+          executeWithRetry(async () => {
+            if (sanitized.length === 0) {
+              await db.delete(shopeeAnalyticsMasterCogs);
+            } else {
+              const chunkSize = 150;
+              for (let i = 0; i < sanitized.length; i += chunkSize) {
+                const chunk = sanitized.slice(i, i + chunkSize);
+                await db
+                  .insert(shopeeAnalyticsMasterCogs)
+                  .values(chunk)
+                  .onDuplicateKeyUpdate({
+                    set: {
+                      sku: sql`VALUES(sku)`,
+                      parentSku: sql`VALUES(parent_sku)`,
+                      productName: sql`VALUES(product_name)`,
+                      category: sql`VALUES(category)`,
+                      sellingPrice: sql`VALUES(selling_price)`,
+                      hpp: sql`VALUES(hpp)`,
+                      updatedAt: sql`VALUES(updated_at)`,
+                    },
+                  });
+              }
+              const ids = sanitized.map((x) => x.id);
+              await db
+                .delete(shopeeAnalyticsMasterCogs)
+                .where(notInArray(shopeeAnalyticsMasterCogs.id, ids));
+            }
+          }),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('MySQL master-cogs sync timed out')), 12000)),
+        ]);
+        clearCache('shopee_analytics_master_cogs');
+        savedToMysql = true;
+      } catch (err: any) {
+        console.error('[Shopee Analytics MySQL PUT master-cogs error]', err?.message || err);
+        tripDbCircuit(`Shopee Analytics PUT master-cogs failed: ${err?.message || err}`, err);
+      }
+    }
 
     store.masterCogs = sanitized;
     saveFallbackData();
-    return res.json({ ok: true, count: sanitized.length });
+    return res.json({
+      ok: true,
+      count: sanitized.length,
+      storage: savedToMysql ? 'mysql' : 'fallback',
+    });
   });
 
   app.post('/api/shopee-analytics/ai-insights', async (req, res) => {
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey || !apiKey.trim()) {
       return res.status(500).json({
-        error: 'GEMINI_API_KEY belum dikonfigurasi pada environment server. Tambahkan secret GEMINI_API_KEY untuk menggunakan AI Financial Analyst.',
+        error: 'GEMINI_API_KEY belum dikonfigurasi pada environment server. Tambahkan secret GEMINI_API_KEY untuk menggunakan AI Financial & Products Analyst.',
       });
     }
 
-    const { activePeriod, previousPeriod, allPeriodsSummary } = req.body || {};
+    const { activePeriod, previousPeriod, allPeriodsSummary, evaluationSummary } = req.body || {};
     if (!activePeriod || typeof activePeriod !== 'object') {
       return res.status(400).json({
         error: 'Data periode aktif wajib dikirim untuk dianalisis.',
@@ -2508,49 +2826,103 @@ FROM products p;
         },
       });
 
-      const topProducts = Array.isArray(activePeriod.products)
-        ? [...activePeriod.products]
-            .sort((a: any, b: any) => Number(b.gmv || 0) - Number(a.gmv || 0))
-            .slice(0, 15)
-            .map((p: any) => ({
-              sku: p.sku,
-              nama: p.productName,
-              kategori: p.category,
-              terjual: p.unitsSold,
-              omzet: p.gmv,
-              totalHpp: p.totalHpp,
-              estMarginPersen: Number(Number(p.marginPercent || 0).toFixed(2)),
-              statusHpp: p.matchedStatus,
+      const rawProducts: any[] = Array.isArray(evaluationSummary?.products)
+        ? evaluationSummary.products
+        : Array.isArray(activePeriod.products)
+        ? activePeriod.products
+        : [];
+
+      const mapProductForAi = (p: any) => ({
+        sku: p.sku || '-',
+        nama: p.productName || p.sku || '-',
+        kategori: p.category || 'Umum',
+        terjual: Number(p.unitsSold || 0),
+        omzetGmv: Math.round(Number(p.gmv || 0)),
+        totalHpp: Math.round(Number(p.totalHpp || 0)),
+        potonganShopee: Math.round(Number(p.effectiveFee ?? p.actualFeeTotal ?? p.estimatedShopeeFee ?? 0)),
+        biayaIklan: Math.round(Number(p.effectiveAdSpend ?? p.adSpendShare ?? 0)),
+        labaBersih: Math.round(Number(p.effectiveNetProfit ?? p.netMarginEstimate ?? 0)),
+        marginPersen: Number(Number(p.effectiveMarginPct ?? p.marginPercent ?? 0).toFixed(2)),
+        roas: Number(Number(p.effectiveRoas ?? p.roas ?? 0).toFixed(2)),
+        konversiPersen: Number(Number(p.effectiveConversionPct ?? p.conversionRate ?? 0).toFixed(2)),
+        views: Number(p.views || 0),
+        statusHpp: p.matchedStatus || 'unmatched',
+        flag: [
+          p.isLoss ? 'RUGI' : null,
+          p.isBoncos ? 'IKLAN_BONCOS' : null,
+          p.canRaisePrice ? 'POTENSI_NAIK_HARGA' : null,
+          p.needsDiscount ? 'KONVERSI_RENDAH' : null,
+          p.matchedStatus === 'unmatched' ? 'HPP_BELUM_DIISI' : null,
+        ].filter(Boolean),
+      });
+
+      const topProfitProducts = [...rawProducts]
+        .sort((a, b) => Number(b.effectiveNetProfit ?? b.netMarginEstimate ?? b.gmv ?? 0) - Number(a.effectiveNetProfit ?? a.netMarginEstimate ?? a.gmv ?? 0))
+        .slice(0, 10)
+        .map(mapProductForAi);
+
+      const topGmvProducts = [...rawProducts]
+        .sort((a, b) => Number(b.gmv || 0) - Number(a.gmv || 0))
+        .slice(0, 10)
+        .map(mapProductForAi);
+
+      const attentionProducts = [...rawProducts]
+        .filter((p) => Number(p.unitsSold || 0) > 0 || Number(p.effectiveAdSpend ?? p.adSpendShare ?? 0) > 0 || Number(p.views || 0) >= 50)
+        .sort((a, b) => Number(a.effectiveNetProfit ?? a.netMarginEstimate ?? 0) - Number(b.effectiveNetProfit ?? b.netMarginEstimate ?? 0))
+        .slice(0, 8)
+        .map(mapProductForAi);
+
+      const unmatchedHppCount = rawProducts.filter((p) => p.matchedStatus === 'unmatched' && Number(p.unitsSold || 0) > 0).length;
+
+      const topAdCampaigns = Array.isArray(activePeriod.adCampaigns)
+        ? [...activePeriod.adCampaigns]
+            .sort((a: any, b: any) => Number(b.adSpend || 0) - Number(a.adSpend || 0))
+            .slice(0, 10)
+            .map((c: any) => ({
+              namaKampanye: c.name,
+              mode: c.biddingMode,
+              status: c.status,
+              biayaIklan: Math.round(Number(c.adSpend || 0)),
+              omzetIklan: Math.round(Number(c.adGmv || 0)),
+              roas: Number(Number(c.roas || 0).toFixed(2)),
+              konversi: Number(c.conversions || 0),
+              matchedSku: c.matchedProductSku || null,
             }))
         : [];
 
-      const lowMarginProducts = Array.isArray(activePeriod.products)
-        ? [...activePeriod.products]
-            .filter((p: any) => Number(p.unitsSold || 0) > 0)
-            .sort((a: any, b: any) => Number(a.marginPercent || 0) - Number(b.marginPercent || 0))
-            .slice(0, 6)
-            .map((p: any) => ({
-              sku: p.sku,
-              nama: p.productName,
-              estMarginPersen: Number(Number(p.marginPercent || 0).toFixed(2)),
-              omzet: p.gmv,
-            }))
-        : [];
+      const effectiveDeductions = evaluationSummary?.effectiveTotalDeductions ?? activePeriod.totalDeductions;
+      const effectiveNetProfit = evaluationSummary?.effectiveNetProfit ?? activePeriod.netProfit;
+      const effectiveMargin = evaluationSummary?.effectiveProfitMargin ?? activePeriod.profitMargin;
 
       const analysisPayload = {
         periodeAktif: {
           label: activePeriod.label,
           totalGmv: activePeriod.totalGmv,
           netIncomeDiterima: activePeriod.netIncome,
-          totalPotonganShopee: activePeriod.totalDeductions,
+          totalPotonganShopee: effectiveDeductions,
+          rasioPotonganPersen: evaluationSummary?.effectiveActualDeductionPct ?? (activePeriod.totalGmv > 0 ? Number(((activePeriod.totalDeductions / activePeriod.totalGmv) * 100).toFixed(2)) : 0),
           totalHppModal: activePeriod.totalCogs,
           biayaIklan: activePeriod.adSpend,
-          labaBersih: activePeriod.netProfit,
-          marginLabaPersen: activePeriod.profitMargin,
-          roas: activePeriod.roas,
+          labaBersih: effectiveNetProfit,
+          marginLabaPersen: effectiveMargin,
+          roasToko: activePeriod.roas,
+          totalSkuAktif: rawProducts.length,
+          skuBelumPunyaHpp: unmatchedHppCount,
+          jumlahSkuBoncosIklan: evaluationSummary?.boncosCount ?? 0,
+          belanjaIklanBoncos: evaluationSummary?.boncosSpendAtRisk ?? 0,
           statistikToko: activePeriod.shopStats,
           performaIklan: activePeriod.ads,
-          rincianPotongan: activePeriod.incomeBreakdown,
+          rincianPotongan: {
+            adminFee: activePeriod.incomeBreakdown?.adminFee,
+            serviceFee: activePeriod.incomeBreakdown?.serviceFee,
+            freeShippingXtra: activePeriod.incomeBreakdown?.freeShippingXtra,
+            cashbackXtra: activePeriod.incomeBreakdown?.cashbackXtra,
+            sellerVoucher: activePeriod.incomeBreakdown?.sellerVoucher,
+            taxPph22: activePeriod.incomeBreakdown?.taxPph22,
+            amsCommission: activePeriod.incomeBreakdown?.amsCommission,
+            autoAdTopup: activePeriod.incomeBreakdown?.autoAdTopup,
+            refundAmount: activePeriod.incomeBreakdown?.refundAmount,
+          },
         },
         periodeSebelumnya: previousPeriod
           ? {
@@ -2564,22 +2936,34 @@ FROM products p;
             }
           : null,
         trenHistorisRingkas: Array.isArray(allPeriodsSummary) ? allPeriodsSummary.slice(-6) : [],
-        top15Produk: topProducts,
-        produkMarginTerendah: lowMarginProducts,
+        top10ProdukProfitTertinggi: topProfitProducts,
+        top10ProdukOmzetTertinggi: topGmvProducts,
+        produkPerluEvaluasiAtauRugi: attentionProducts,
+        top10KampanyeIklan: topAdCampaigns,
       };
 
-      const prompt = `Anda adalah analis keuangan e-commerce Shopee senior (Bahasa Indonesia).
-Analisis data performa toko berikut secara tajam, akurat, dan berbasis angka nyata dari JSON di bawah (jangan mengarang angka di luar data):
+      const prompt = `Anda adalah Financial & E-Commerce Product Analyst senior khusus toko Shopee (Bahasa Indonesia).
+Analisis data KEUANGAN TOKO sekaligus PERFORMA PRODUK/SKU & IKLAN berikut secara tajam, akurat, dan berbasis angka nyata dari JSON di bawah (dilarang mengarang angka/SKU di luar data):
 
 ${JSON.stringify(analysisPayload, null, 2)}
 
-Berikan:
-1. ringkasanEksekutif: 2-3 kalimat ringkasan kondisi profitabilitas, efisiensi potongan Shopee, dan iklan.
-2. skorKesehatan: Nilai skor singkat misalnya "82/100 - Sehat & Bertumbuh" atau "61/100 - Perlu Optimasi Margin".
-3. temuanKritis: 3-4 poin temuan berbasis angka (potongan admin/layanan, ROAS, konversi, atau SKU yang belum punya HPP).
-4. aksiPrioritas: 3 rekomendasi aksi konkret dengan judul, estimasi dampak bisnis, dan langkah eksekusi.
-5. optimasiIklan: 2-3 saran taktis terkait ROAS, CIR, CPC, dan alokasi budget iklan Shopee.
-6. strategiProduk: 2-3 saran terkait SKU terlaris, bundling, atau penyesuaian harga SKU bermargin tipis.`;
+Tugas Anda mencakup 2 pilar utama:
+A. FINANCIAL ANALYST: Audit struktur GMV -> Potongan Shopee (Admin, Gratis Ongkir XTRA, Promo XTRA, AMS, PPh 22) -> HPP -> Biaya Iklan -> Laba Bersih & Tren MoM.
+B. PRODUCTS & ADS ANALYST: Audit SKU penyumbang profit terbesar, SKU yang merugi/margin tipis/iklan boncos/konversi rendah/belum memiliki HPP, serta efisiensi kampanye iklan.
+
+Format output JSON wajib sesuai schema:
+1. ringkasanEksekutif: 2-3 kalimat padat merangkum kondisi kesehatan finansial toko & kontribusi portofolio produk.
+2. skorKesehatan: Nilai skor singkat, misal "82/100 - Sehat & Profitabel" atau "58/100 - Margin Tertekan Biaya".
+3. analisisFinansial:
+   - ringkasanProfitabilitas: 2-3 kalimat audit arus kas, laba bersih, perbandingan MoM, dan beban biaya keseluruhan.
+   - sorotanPotonganShopee: 3 poin analisis komponen potongan Shopee terbesar & dampaknya terhadap margin toko.
+4. analisisProduk:
+   - produkUnggulan: 3 SKU unggulan dari data nyata (isi sku, nama, insight angka performa, dan aksi scale-up/optimasi harga).
+   - produkPerluPerhatian: 3 SKU bermasalah/rugi/margin tipis/boncos/konversi rendah/HPP nol (isi sku, nama, insight masalah berbasis angka, dan aksi perbaikan).
+5. temuanKritis: 3-4 temuan penting berbasis angka nyata (kombinasi temuan keuangan, konversi toko, dan kelengkapan HPP).
+6. aksiPrioritas: 3 rekomendasi aksi paling berdampak dengan judul, estimasi dampak bisnis, dan langkah eksekusi konkret.
+7. optimasiIklan: 2-3 saran taktis terkait kampanye iklan, ROAS, CIR, dan penghentian/penyesuaian iklan boncos.
+8. strategiProduk: 2-3 saran strategis untuk optimasi portofolio produk, bundling, pricing, dan kelengkapan HPP.`;
 
       const modelName = 'gemini-4-hydrogen';
       const response = await ai.models.generateContent({
@@ -2592,6 +2976,46 @@ Berikan:
             properties: {
               ringkasanEksekutif: { type: Type.STRING },
               skorKesehatan: { type: Type.STRING },
+              analisisFinansial: {
+                type: Type.OBJECT,
+                properties: {
+                  ringkasanProfitabilitas: { type: Type.STRING },
+                  sorotanPotonganShopee: { type: Type.ARRAY, items: { type: Type.STRING } },
+                },
+                required: ['ringkasanProfitabilitas', 'sorotanPotonganShopee'],
+              },
+              analisisProduk: {
+                type: Type.OBJECT,
+                properties: {
+                  produkUnggulan: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        sku: { type: Type.STRING },
+                        nama: { type: Type.STRING },
+                        insight: { type: Type.STRING },
+                        aksi: { type: Type.STRING },
+                      },
+                      required: ['sku', 'nama', 'insight', 'aksi'],
+                    },
+                  },
+                  produkPerluPerhatian: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        sku: { type: Type.STRING },
+                        nama: { type: Type.STRING },
+                        insight: { type: Type.STRING },
+                        aksi: { type: Type.STRING },
+                      },
+                      required: ['sku', 'nama', 'insight', 'aksi'],
+                    },
+                  },
+                },
+                required: ['produkUnggulan', 'produkPerluPerhatian'],
+              },
               temuanKritis: { type: Type.ARRAY, items: { type: Type.STRING } },
               aksiPrioritas: {
                 type: Type.ARRAY,
@@ -2611,6 +3035,8 @@ Berikan:
             required: [
               'ringkasanEksekutif',
               'skorKesehatan',
+              'analisisFinansial',
+              'analisisProduk',
               'temuanKritis',
               'aksiPrioritas',
               'optimasiIklan',

@@ -133,6 +133,32 @@ async function migrate() {
       comment TEXT,
       photo_url TEXT,
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )`,
+    `CREATE TABLE IF NOT EXISTS shopee_analytics_periods (
+      period_id VARCHAR(32) PRIMARY KEY,
+      month INT NOT NULL,
+      year INT NOT NULL,
+      label VARCHAR(120) NOT NULL,
+      total_gmv DOUBLE NOT NULL,
+      net_income DOUBLE NOT NULL,
+      total_deductions DOUBLE NOT NULL,
+      total_cogs DOUBLE NOT NULL,
+      ad_spend DOUBLE NOT NULL,
+      net_profit DOUBLE NOT NULL,
+      roas DOUBLE NOT NULL,
+      profit_margin DOUBLE NOT NULL,
+      payload_json LONGTEXT NOT NULL,
+      updated_at VARCHAR(64) NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS shopee_analytics_master_cogs (
+      id VARCHAR(255) PRIMARY KEY,
+      sku VARCHAR(255) NOT NULL,
+      parent_sku VARCHAR(255) NOT NULL,
+      product_name VARCHAR(500) NOT NULL,
+      category VARCHAR(255) NOT NULL,
+      selling_price DOUBLE DEFAULT 0,
+      hpp DOUBLE DEFAULT 0,
+      updated_at VARCHAR(64) NOT NULL
     )`
   ];
 
@@ -161,7 +187,8 @@ async function migrate() {
     `ALTER TABLE products ADD COLUMN hide_specs TINYINT(1) DEFAULT 0 NULL`,
     `ALTER TABLE products ADD COLUMN not_softlens TINYINT(1) DEFAULT 0 NULL`,
     `ALTER TABLE products ADD COLUMN description VARCHAR(1000) NULL`,
-    `ALTER TABLE products ADD COLUMN is_flash_sale TINYINT(1) DEFAULT 0 NULL`
+    `ALTER TABLE products ADD COLUMN is_flash_sale TINYINT(1) DEFAULT 0 NULL`,
+    `ALTER TABLE shopee_analytics_periods MODIFY COLUMN payload_json LONGTEXT NOT NULL`
   ];
 
   for (const sql of alters) {

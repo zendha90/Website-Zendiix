@@ -5234,7 +5234,7 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                               </td>
                               <td
                                 title={product ? (draftUsed > 0 ? `Stok DB: ${stokDb} | Antrian form: -${draftUsed} | Sisa live: ${stokSaatIni}` : `Stok DB: ${stokDb}`) : undefined}
-                                className={`${computedBg} border-r border-slate-200 px-1 py-1 text-[10px] w-6 text-center font-mono font-bold ${product ? (stokSaatIni <= 0 ? "text-red-600 bg-red-50" : draftUsed > 0 ? "text-amber-700 bg-amber-50/70" : "text-indigo-600") : "text-slate-600"}`}
+                                className={`${computedBg} border-r border-slate-200 px-1 py-1 text-[10px] w-6 text-center font-mono font-bold ${product ? (stokSaatIni < 0 ? "text-red-600 bg-red-50" : "text-indigo-600") : "text-slate-600"}`}
                               >
                                 {product ? stokSaatIni : "-"}
                               </td>

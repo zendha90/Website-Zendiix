@@ -16,7 +16,7 @@ const IDB_VERSION = 1;
 const IDB_STORE = 'kv_store';
 
 export const DEFAULT_BACKEND_CONFIG: BackendConfig = {
-  mode: 'local',
+  mode: 'backend',
   apiBaseUrl: '/api/shopee-analytics',
   authToken: '',
   authHeaderType: 'Bearer',
@@ -30,29 +30,11 @@ export const DEFAULT_BACKEND_CONFIG: BackendConfig = {
 };
 
 export function loadBackendConfig(): BackendConfig {
-  try {
-    const raw = localStorage.getItem(STORAGE_CONFIG_KEY);
-    if (!raw) return DEFAULT_BACKEND_CONFIG;
-    const parsed = JSON.parse(raw);
-    return {
-      ...DEFAULT_BACKEND_CONFIG,
-      ...parsed,
-      endpoints: {
-        ...DEFAULT_BACKEND_CONFIG.endpoints,
-        ...(parsed.endpoints || {}),
-      },
-    };
-  } catch {
-    return DEFAULT_BACKEND_CONFIG;
-  }
+  return DEFAULT_BACKEND_CONFIG;
 }
 
-export function saveBackendConfig(cfg: BackendConfig): void {
-  try {
-    localStorage.setItem(STORAGE_CONFIG_KEY, JSON.stringify(cfg));
-  } catch (err) {
-    console.warn('Gagal menyimpan config backend:', err);
-  }
+export function saveBackendConfig(_cfg: BackendConfig): void {
+  // Backend MySQL aktif otomatis untuk seluruh browser tanpa konfigurasi manual
 }
 
 function openIdb(): Promise<IDBDatabase | null> {

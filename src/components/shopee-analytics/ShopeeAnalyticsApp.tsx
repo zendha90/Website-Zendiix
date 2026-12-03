@@ -6,24 +6,21 @@ import {
   ChevronDown,
   ChevronUp,
   Compass,
-  Database,
   LayoutDashboard,
   Loader2,
   Menu,
   Package,
   Plus,
-  RefreshCw,
   RotateCcw,
   ShoppingBag,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
   TrendingUp,
   X,
 } from 'lucide-react';
 import {
   AnalysisSettings,
-  ApiExchangeLog,
-  BackendConfig,
   DeductionSourceMode,
   MasterCogsItem,
   MonthlyFinancialKPIs,
@@ -31,15 +28,15 @@ import {
   ShopeeAnalyticsTab,
 } from '../../types/shopeeAnalytics';
 import {
-  loadBackendConfig,
+  DEFAULT_BACKEND_CONFIG,
   loadLocalDatabase,
-  saveBackendConfig,
   saveLocalDatabase,
   ShopeeDataProvider,
 } from '../../services/shopeeDataProvider';
-import { buildDemoPeriods, DEFAULT_DEMO_MASTER_COGS } from '../../utils/shopeeDemoData';
 import {
   aggregateYtdPeriod,
+  attachAdsReportToPeriod,
+  parseAdsFile,
   recalculatePeriodWithCatalog,
 } from '../../utils/shopeeParsers';
 import {
@@ -52,7 +49,7 @@ import { DashboardOverviewTab } from './DashboardOverviewTab';
 import { ProductsAdsTab } from './ProductsAdsTab';
 import { GrowthInsightsTab } from './GrowthInsightsTab';
 import { TrendsTab } from './TrendsTab';
-import { IntegrationsAiTab } from './IntegrationsAiTab';
+import { FinancialProductsAiTab } from './FinancialProductsAiTab';
 import { MonthlyUploadModal } from './MonthlyUploadModal';
 import { MasterCatalogModal } from './MasterCatalogModal';
 
@@ -68,14 +65,9 @@ export const ShopeeAnalyticsApp: React.FC<ShopeeAnalyticsAppProps> = ({
 
   const [periods, setPeriods] = useState<MonthlyFinancialKPIs[]>([]);
   const [masterCogs, setMasterCogs] = useState<MasterCogsItem[]>([]);
-  const [backendConfig, setBackendConfig] = useState<BackendConfig>(() =>
-    loadBackendConfig()
-  );
   const [selectedPeriodId, setSelectedPeriodId] = useState<string>('');
   const [loadingInitial, setLoadingInitial] = useState(true);
-  const [syncingTopBar, setSyncingTopBar] = useState(false);
   const [statusToast, setStatusToast] = useState<{ ok: boolean; text: string } | null>(null);
-  const [apiLogs, setApiLogs] = useState<ApiExchangeLog[]>([]);
 
   const [isUploadModalOpen, setIsUploadModalOpen] = useState(false);
   const [isMasterModalOpen, setIsMasterModalOpen] = useState(false);
@@ -97,10 +89,6 @@ export const ShopeeAnalyticsApp: React.FC<ShopeeAnalyticsAppProps> = ({
     []
   );
 
-  const pushApiLog = useCallback((log: ApiExchangeLog) => {
-    setApiLogs((prev) => [log, ...prev].slice(0, 25));
-  }, []);
-
   const showToast = useCallback((ok: boolean, text: string) => {
     setStatusToast({ ok, text });
     setTimeout(() => {
@@ -109,11 +97,11 @@ export const ShopeeAnalyticsApp: React.FC<ShopeeAnalyticsAppProps> = ({
   }, []);
 
   const provider = useMemo(
-    () => new ShopeeDataProvider(backendConfig, pushApiLog),
-    [backendConfig, pushApiLog]
+    () => new ShopeeDataProvider(DEFAULT_BACKEND_CONFIG),
+    []
   );
 
-  // Initial load from IndexedDB / localStorage (or backend if mode === 'backend')
+  // Initial load from MySQL backend (with IndexedDB local fallback cache)
   useEffect(() => {
     let mounted = true;
     (async () => {
@@ -124,18 +112,31 @@ export const ShopeeAnalyticsApp: React.FC<ShopeeAnalyticsAppProps> = ({
         let loadedPeriods = local.periods;
         let loadedMaster = local.masterCogs;
 
-        if (backendConfig.mode === 'backend') {
-          const [pRes, mRes] = await Promise.all([
-            provider.fetchBackendPeriods(),
-            provider.fetchBackendMasterCogs(),
-          ]);
-          if (!mounted) return;
-          if (pRes.ok && pRes.periods.length > 0) {
-            loadedPeriods = pRes.periods;
-          }
-          if (mRes.ok && mRes.masterCogs.length > 0) {
-            loadedMaster = mRes.masterCogs;
-          }
+        const [pRes, mRes] = await Promise.all([
+          provider.fetchBackendPeriods(),
+          provider.fetchBackendMasterCogs(),
+        ]);
+        if (!mounted) return;
+        const backendHasPeriods = pRes.ok && pRes.periods.length > 0;
+        const backendHasMaster = mRes.ok && mRes.masterCogs.length > 0;
+
+        if (backendHasPeriods) {
+          loadedPeriods = pRes.periods;
+        }
+        if (backendHasMaster) {
+          loadedMaster = mRes.masterCogs;
+        }
+        if (backendHasPeriods || backendHasMaster) {
+          await saveLocalDatabase(loadedPeriods, loadedMaster);
+        } else if (
+          pRes.ok &&
+          local.periods.some((p) => p.source !== 'demo')
+        ) {
+          // Migrate existing real local periods/master to MySQL on first connect
+          await provider.pushAllLocalToBackend(
+            local.periods.filter((p) => p.source !== 'demo'),
+            local.masterCogs
+          );
         }
 
         setPeriods(loadedPeriods);
@@ -200,24 +201,17 @@ export const ShopeeAnalyticsApp: React.FC<ShopeeAnalyticsAppProps> = ({
     [activePeriod, previousPeriod, analysisSettings]
   );
 
-  const handleUpdateBackendConfig = (next: BackendConfig) => {
-    setBackendConfig(next);
-    saveBackendConfig(next);
-  };
-
   const handleSaveUploadedPeriod = async (
     newPeriod: MonthlyFinancialKPIs,
     updatedMaster: MasterCogsItem[],
     overwrite: boolean
   ): Promise<{ ok: boolean; conflict?: boolean; error?: string }> => {
-    if (backendConfig.mode === 'backend') {
-      const res = await provider.pushPeriodToBackend(newPeriod, overwrite);
-      if (!res.ok) {
-        return res;
-      }
-      if (updatedMaster.length > 0) {
-        await provider.syncMasterCogsToBackend(updatedMaster);
-      }
+    const res = await provider.pushPeriodToBackend(newPeriod, overwrite);
+    if (!res.ok) {
+      return res;
+    }
+    if (updatedMaster.length > 0) {
+      await provider.syncMasterCogsToBackend(updatedMaster);
     }
 
     const nextPeriods = [
@@ -241,15 +235,11 @@ export const ShopeeAnalyticsApp: React.FC<ShopeeAnalyticsAppProps> = ({
     setPeriods(recalculated);
     await saveLocalDatabase(recalculated, nextMaster);
 
-    if (backendConfig.mode === 'backend') {
-      const res = await provider.pushAllLocalToBackend(recalculated, nextMaster);
-      if (res.ok) {
-        showToast(true, `Master HPP (${nextMaster.length} SKU) tersimpan & tersinkron ke backend.`);
-      } else {
-        showToast(false, `Tersimpan lokal, namun sinkron backend gagal: ${res.error}`);
-      }
-    } else {
+    const res = await provider.pushAllLocalToBackend(recalculated, nextMaster);
+    if (res.ok) {
       showToast(true, `Master HPP (${nextMaster.length} SKU) disimpan & seluruh periode dihitung ulang.`);
+    } else {
+      showToast(false, `Tersimpan lokal, namun sinkronisasi database gagal: ${res.error}`);
     }
   };
 
@@ -286,13 +276,40 @@ export const ShopeeAnalyticsApp: React.FC<ShopeeAnalyticsAppProps> = ({
     await handleSaveMasterCogs(nextMaster);
   };
 
+  const handleImportAdsForActivePeriod = async (file: File) => {
+    if (!activePeriod || activePeriod.periodId.startsWith('YTD-')) {
+      showToast(false, 'Pilih periode bulanan tertentu (bukan YTD) untuk mengimpor Data Iklan.');
+      return;
+    }
+    const adsRes = await parseAdsFile(file);
+    if (!adsRes.data) {
+      showToast(false, adsRes.warnings[0] || 'Gagal membaca file Iklan Shopee.');
+      return;
+    }
+    const updatedPeriod = attachAdsReportToPeriod(
+      activePeriod,
+      adsRes.data,
+      adsRes.campaigns || []
+    );
+    const nextPeriods = periods
+      .map((p) => (p.periodId === updatedPeriod.periodId ? updatedPeriod : p))
+      .sort((a, b) => a.periodId.localeCompare(b.periodId));
+
+    setPeriods(nextPeriods);
+    await saveLocalDatabase(nextPeriods, masterCogs);
+    await provider.pushPeriodToBackend(updatedPeriod, true);
+    const matchedProds = updatedPeriod.products.filter((p) => (p.adSpendShare || 0) > 0).length;
+    showToast(
+      true,
+      `Data Iklan ${updatedPeriod.label} diperbarui: ${(adsRes.campaigns || []).length} kampanye (${matchedProds} produk cocok).`
+    );
+  };
+
   const handleDeletePeriod = async () => {
     if (!periodToDelete) return;
     setDeletingPeriod(true);
     try {
-      if (backendConfig.mode === 'backend') {
-        await provider.deletePeriodFromBackend(periodToDelete.periodId);
-      }
+      await provider.deletePeriodFromBackend(periodToDelete.periodId);
       const next = periods.filter((p) => p.periodId !== periodToDelete.periodId);
       setPeriods(next);
       await saveLocalDatabase(next, masterCogs);
@@ -306,100 +323,12 @@ export const ShopeeAnalyticsApp: React.FC<ShopeeAnalyticsAppProps> = ({
     }
   };
 
-  const handleSyncButton = async () => {
-    setSyncingTopBar(true);
-    try {
-      if (backendConfig.mode === 'backend') {
-        const res = await provider.pushAllLocalToBackend(sortedPeriods, masterCogs);
-        if (res.ok) {
-          showToast(true, `Sinkron berhasil: ${res.syncedPeriods} periode & Master HPP terkirim ke backend.`);
-        } else {
-          showToast(false, res.error || 'Sinkronisasi backend gagal.');
-        }
-      } else {
-        setActiveTab('integrations');
-      }
-    } finally {
-      setSyncingTopBar(false);
-    }
-  };
-
-  const handleTestConnection = async () => {
-    const res = await provider.testConnection();
-    return { ok: res.ok, message: res.message };
-  };
-
-  const handlePushAllToBackend = async () => {
-    const res = await provider.pushAllLocalToBackend(sortedPeriods, masterCogs);
-    return {
-      ok: res.ok,
-      message: res.ok
-        ? `Berhasil mendorong ${res.syncedPeriods} periode & ${masterCogs.length} Master SKU ke Backend API.`
-        : res.error || 'Gagal sinkronisasi ke backend.',
-    };
-  };
-
-  const handlePullFromBackend = async () => {
-    const [pRes, mRes] = await Promise.all([
-      provider.fetchBackendPeriods(),
-      provider.fetchBackendMasterCogs(),
-    ]);
-    if (!pRes.ok) {
-      return { ok: false, message: pRes.error || 'Gagal menarik data dari backend.' };
-    }
-    const nextPeriods = pRes.periods;
-    const nextMaster = mRes.ok && mRes.masterCogs.length > 0 ? mRes.masterCogs : masterCogs;
-    setPeriods(nextPeriods);
-    setMasterCogs(nextMaster);
-    await saveLocalDatabase(nextPeriods, nextMaster);
-    if (nextPeriods.length > 0) {
-      setSelectedPeriodId(nextPeriods[nextPeriods.length - 1].periodId);
-    }
-    return {
-      ok: true,
-      message: `Berhasil menarik ${nextPeriods.length} periode & ${nextMaster.length} Master SKU dari backend.`,
-    };
-  };
-
-  const handleResetDemoData = async () => {
-    const demoPeriods = buildDemoPeriods();
-    const demoMaster = DEFAULT_DEMO_MASTER_COGS;
-    setPeriods(demoPeriods);
-    setMasterCogs(demoMaster);
-    setSelectedPeriodId(demoPeriods[demoPeriods.length - 1].periodId);
-    await saveLocalDatabase(demoPeriods, demoMaster);
-    showToast(true, 'Data demo 6 bulan (Mei–Oktober 2026) dimuat ulang.');
-  };
-
-  const handleApplyImportedDatabase = async (
-    nextPeriods: MonthlyFinancialKPIs[],
-    nextMaster: MasterCogsItem[],
-    syncToBackend: boolean
-  ) => {
-    setPeriods(nextPeriods);
-    setMasterCogs(nextMaster);
-    if (nextPeriods.length > 0) {
-      setSelectedPeriodId(nextPeriods[nextPeriods.length - 1].periodId);
-    }
-    await saveLocalDatabase(nextPeriods, nextMaster);
-    if (syncToBackend) {
-      const res = await provider.pushAllLocalToBackend(nextPeriods, nextMaster);
-      if (res.ok) {
-        showToast(true, `Database diimpor & tersinkron (${res.syncedPeriods} periode) ke backend.`);
-      } else {
-        showToast(false, `Impor lokal berhasil, namun sinkron backend gagal: ${res.error}`);
-      }
-    } else {
-      showToast(true, `Berhasil menerapkan ${nextPeriods.length} periode ke penyimpanan lokal.`);
-    }
-  };
-
   const navItems: { id: ShopeeAnalyticsTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
     { id: 'dashboard', label: 'Ringkasan Finansial', icon: LayoutDashboard },
     { id: 'products_ads', label: 'Produk & Iklan', icon: ShoppingBag },
     { id: 'growth', label: 'Growth Insights', icon: Compass },
     { id: 'trends', label: 'Tren Historis', icon: TrendingUp },
-    { id: 'integrations', label: 'Integrasi Backend & AI', icon: Database },
+    { id: 'ai_analyst', label: 'AI Analyst (Gemini)', icon: Sparkles },
   ];
 
   return (
@@ -535,6 +464,23 @@ export const ShopeeAnalyticsApp: React.FC<ShopeeAnalyticsAppProps> = ({
                   />
                 </div>
 
+                {/* Anti Double-Counting Auto Ad Top-up Toggle */}
+                <label className="flex items-start gap-2 pt-1 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(analysisSettings.includeAutoAdTopupInDeductions)}
+                    onChange={(e) =>
+                      updateAnalysisSettings({
+                        includeAutoAdTopupInDeductions: e.target.checked,
+                      })
+                    }
+                    className="mt-0.5 rounded border-slate-300 text-teal-600 focus:ring-teal-500 accent-teal-600"
+                  />
+                  <span className="text-[11px] leading-snug text-slate-600">
+                    Sertakan Biaya Isi Saldo Iklan Otomatis ke Potongan Shopee
+                  </span>
+                </label>
+
                 {/* Threshold Grid */}
                 <div className="space-y-1.5 pt-1 border-t border-slate-100">
                   <div className="flex items-center justify-between">
@@ -662,21 +608,13 @@ export const ShopeeAnalyticsApp: React.FC<ShopeeAnalyticsAppProps> = ({
           </div>
         </nav>
 
-        {/* Sidebar Footer: Mode Status & Return to Admin */}
+        {/* Sidebar Footer: Period Count & Return to Admin */}
         <div className="p-3 border-t border-slate-200/80 space-y-2.5">
-          <div className="px-2 space-y-1 text-[11px]">
-            <div className="flex items-center justify-between text-slate-500">
-              <span>Penyimpanan</span>
-              <span className="font-semibold text-slate-800">
-                {backendConfig.mode === 'backend' ? 'Backend API' : 'Lokal (Offline)'}
-              </span>
-            </div>
-            <div className="flex items-center justify-between text-slate-500">
-              <span>Total Periode</span>
-              <span className="font-mono tabular-nums font-semibold text-slate-800">
-                {sortedPeriods.length} bulan
-              </span>
-            </div>
+          <div className="px-2 flex items-center justify-between text-[11px] text-slate-500">
+            <span>Total Periode</span>
+            <span className="font-mono tabular-nums font-semibold text-slate-800">
+              {sortedPeriods.length} bulan
+            </span>
           </div>
 
           <button
@@ -730,21 +668,6 @@ export const ShopeeAnalyticsApp: React.FC<ShopeeAnalyticsAppProps> = ({
 
               <button
                 type="button"
-                disabled={syncingTopBar}
-                onClick={handleSyncButton}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
-              >
-                {syncingTopBar ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <RefreshCw className="w-3.5 h-3.5 text-slate-500" />
-                )}
-                <span className="hidden sm:inline">Sync DB</span>
-                <span className="sm:hidden">Sync</span>
-              </button>
-
-              <button
-                type="button"
                 onClick={() => setIsUploadModalOpen(true)}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
               >
@@ -755,7 +678,7 @@ export const ShopeeAnalyticsApp: React.FC<ShopeeAnalyticsAppProps> = ({
           </div>
 
           {/* Dynamic Period Filter Bar */}
-          {sortedPeriods.length > 0 && activeTab !== 'integrations' && (
+          {sortedPeriods.length > 0 && (
             <div className="border-t border-slate-100 bg-slate-50/70">
               <div className="max-w-7xl mx-auto px-4 sm:px-6 py-2 flex items-center gap-2 overflow-x-auto scrollbar-none">
                 {periodsByYear.map(([yr, yrPeriods]) => (
@@ -861,6 +784,7 @@ export const ShopeeAnalyticsApp: React.FC<ShopeeAnalyticsAppProps> = ({
                   activePeriod={activePeriod}
                   settings={analysisSettings}
                   onQuickUpdateSkuHpp={handleQuickUpdateSkuHpp}
+                  onImportAdsFile={handleImportAdsForActivePeriod}
                 />
               )}
 
@@ -884,20 +808,12 @@ export const ShopeeAnalyticsApp: React.FC<ShopeeAnalyticsAppProps> = ({
                 />
               )}
 
-              {activeTab === 'integrations' && (
-                <IntegrationsAiTab
+              {activeTab === 'ai_analyst' && (
+                <FinancialProductsAiTab
                   periods={sortedPeriods}
-                  masterCogs={masterCogs}
                   activePeriod={activePeriod}
                   previousPeriod={previousPeriod}
-                  backendConfig={backendConfig}
-                  onUpdateBackendConfig={handleUpdateBackendConfig}
-                  apiLogs={apiLogs}
-                  onTestConnection={handleTestConnection}
-                  onPushAllToBackend={handlePushAllToBackend}
-                  onPullFromBackend={handlePullFromBackend}
-                  onResetDemoData={handleResetDemoData}
-                  onApplyImportedDatabase={handleApplyImportedDatabase}
+                  evaluation={evaluation}
                 />
               )}
             </>
@@ -911,6 +827,10 @@ export const ShopeeAnalyticsApp: React.FC<ShopeeAnalyticsAppProps> = ({
         onClose={() => setIsUploadModalOpen(false)}
         existingPeriodIds={sortedPeriods.map((p) => p.periodId)}
         masterCogs={masterCogs}
+        includeAutoAdTopup={Boolean(analysisSettings.includeAutoAdTopupInDeductions)}
+        onChangeIncludeAutoAdTopup={(val) =>
+          updateAnalysisSettings({ includeAutoAdTopupInDeductions: val })
+        }
         onSavePeriod={handleSaveUploadedPeriod}
       />
 

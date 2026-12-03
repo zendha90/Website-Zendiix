@@ -11,6 +11,7 @@ const STORAGE_ANALYSIS_SETTINGS_KEY = 'shopee_analytics_settings_v1';
 export const DEFAULT_ANALYSIS_SETTINGS: AnalysisSettings = {
   deductionMode: 'mixed',
   manualDeductionPct: 17,
+  includeAutoAdTopupInDeductions: false,
   convHighPct: 10,
   marginLowPct: 10,
   minSalesUnits: 5,
@@ -110,9 +111,24 @@ export function evaluatePeriodWithSettings(
     };
   }
 
+  const inc = activePeriod.incomeBreakdown;
+  const autoAdTopupAmt = inc?.autoAdTopup || 0;
+  const baseMarketplaceDeductions =
+    inc?.marketplaceDeductions !== undefined
+      ? inc.marketplaceDeductions
+      : Math.max(
+          0,
+          (activePeriod.totalDeductions || 0) -
+            (inc?.includeAutoAdTopupInDeductions ? autoAdTopupAmt : 0)
+        );
+  const incomeAdjustedDeductions =
+    baseMarketplaceDeductions +
+    (settings.includeAutoAdTopupInDeductions ? autoAdTopupAmt : 0);
+  const hasIncomeReport = incomeAdjustedDeductions > 0;
+
   const periodFallbackFeeRate =
-    activePeriod.totalGmv > 0
-      ? activePeriod.totalDeductions / activePeriod.totalGmv
+    activePeriod.totalGmv > 0 && hasIncomeReport
+      ? incomeAdjustedDeductions / activePeriod.totalGmv
       : settings.manualDeductionPct / 100;
 
   const prevMap = new Map<string, EvaluatedProduct>();
@@ -193,11 +209,9 @@ export function evaluatePeriodWithSettings(
       effectiveFee =
         actualFee > 0 ? actualFee : Math.round(prod.gmv * periodFallbackFeeRate);
     } else {
-      // mixed: actual first, fallback manual slider %
+      // mixed: actual per-SKU fee first, fallback to Income report rate if present, else manual slider %
       effectiveFee =
-        actualFee > 0
-          ? actualFee
-          : Math.round(prod.gmv * (settings.manualDeductionPct / 100));
+        actualFee > 0 ? actualFee : Math.round(prod.gmv * periodFallbackFeeRate);
     }
 
     const effectiveFeeRate =
@@ -304,17 +318,19 @@ export function evaluatePeriodWithSettings(
   const sumProdAdSpend = evaluated.reduce((s, p) => s + p.effectiveAdSpend, 0);
 
   const resolvedTotalDeductions =
-    settings.deductionMode === 'auto' && activePeriod.totalDeductions > 0
-      ? activePeriod.totalDeductions
+    settings.deductionMode !== 'manual' && hasIncomeReport
+      ? incomeAdjustedDeductions
       : effectiveTotalDeductions;
 
+  const resolvedAdSpend = Math.max(activePeriod.adSpend || 0, sumProdAdSpend);
+  const refundAmt = inc?.refundAmount || 0;
+
   const resolvedNetProfit =
-    settings.deductionMode === 'auto' && activePeriod.totalDeductions > 0
-      ? activePeriod.netProfit
-      : activePeriod.totalGmv -
-        resolvedTotalDeductions -
-        activePeriod.totalCogs -
-        (sumProdAdSpend > 0 ? sumProdAdSpend : activePeriod.adSpend);
+    activePeriod.totalGmv -
+    refundAmt -
+    resolvedTotalDeductions -
+    activePeriod.totalCogs -
+    resolvedAdSpend;
 
   const effectiveActualDeductionPct =
     activePeriod.totalGmv > 0
@@ -392,8 +408,8 @@ export function computeProfitBridge(
 
   const prevProdAdSum = prevEval.products.reduce((s, p) => s + p.effectiveAdSpend, 0);
   const curProdAdSum = activeEval.products.reduce((s, p) => s + p.effectiveAdSpend, 0);
-  const prevAds = Math.round(prevProdAdSum > 0 ? prevProdAdSum : previousPeriod.adSpend);
-  const curAds = Math.round(curProdAdSum > 0 ? curProdAdSum : activePeriod.adSpend);
+  const prevAds = Math.round(Math.max(previousPeriod.adSpend, prevProdAdSum));
+  const curAds = Math.round(Math.max(activePeriod.adSpend, curProdAdSum));
 
   const prevGmv = Math.round(previousPeriod.totalGmv);
   const curGmv = Math.round(activePeriod.totalGmv);
