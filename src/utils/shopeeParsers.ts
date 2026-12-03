@@ -720,8 +720,23 @@ export async function parseProductOverviewFile(
     isChildVariant: boolean;
   }
 
-  const candidates: RawCandidateRow[] = [];
-  const groupsWithChildren = new Set<string>();
+  const shortTextHash = (text: string): string => {
+    let h = 2166136261;
+    const s = text.toLowerCase().trim();
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(36).toUpperCase().slice(0, 4).padStart(4, '0');
+  };
+
+  interface ProductGroup {
+    groupKey: string;
+    parentRow: RawCandidateRow | null;
+    childRows: RawCandidateRow[];
+  }
+
+  const groupMap = new Map<string, ProductGroup>();
 
   for (const row of bestTable.rawRows) {
     const values = Object.values(row);
@@ -739,16 +754,13 @@ export async function parseProductOverviewFile(
     if (!rawName && !rawVariant && !rawSku && !rawParent && !rawProdCode) continue;
     if (units === 0 && gmv === 0) continue;
 
-    const groupKey = (rawProdCode || rawParent || rawName).toLowerCase();
+    // Group by unique product identity (Kode Produk or full product name), never merging different products
+    const groupKey = (rawProdCode || rawName || rawParent || rawSku).toLowerCase();
     const isChildVariant =
       Boolean(rawVariant) ||
       Boolean(rawSku && rawSku !== rawParent && rawSku !== rawProdCode);
 
-    if (groupKey && isChildVariant) {
-      groupsWithChildren.add(groupKey);
-    }
-
-    candidates.push({
+    const candidate: RawCandidateRow = {
       rawName,
       rawVariant,
       rawSku,
@@ -763,48 +775,134 @@ export async function parseProductOverviewFile(
       conversionRate: colConv ? parseIndoPercent(row[colConv]) : undefined,
       groupKey,
       isChildVariant,
-    });
+    };
+
+    let group = groupMap.get(groupKey);
+    if (!group) {
+      group = { groupKey, parentRow: null, childRows: [] };
+      groupMap.set(groupKey, group);
+    }
+
+    if (!isChildVariant && !group.parentRow) {
+      group.parentRow = candidate;
+    } else {
+      group.childRows.push(candidate);
+    }
   }
 
   const parsed: Omit<ProductMonthlySale, 'hppUnit' | 'totalHpp' | 'netMarginEstimate' | 'marginPercent' | 'matchedStatus'>[] = [];
   const seenSkus = new Set<string>();
   let rowIndex = 0;
 
-  for (const c of candidates) {
-    // Shopee parentskudetail includes BOTH a parent summary row (Nama Variasi = "-")
-    // AND individual variation sub-rows below it. Skip the parent summary row when child variations exist
-    // so GMV and unitsSold are never double-counted.
-    if (c.groupKey && groupsWithChildren.has(c.groupKey) && !c.isChildVariant) {
-      continue;
-    }
+  for (const group of groupMap.values()) {
+    const refRow = group.parentRow || group.childRows[0];
+    if (!refRow) continue;
 
     rowIndex += 1;
 
-    const displayName =
-      c.rawName && c.rawVariant && !c.rawName.toLowerCase().includes(c.rawVariant.toLowerCase())
-        ? `${c.rawName} - ${c.rawVariant}`
-        : c.rawName || c.rawVariant || c.rawSku || c.rawParent || c.rawProdCode;
+    // Merge all variations into 1 product row per product
+    const hasChildren = group.childRows.length > 0;
+    const childUnits = group.childRows.reduce((s, r) => s + r.units, 0);
+    const childGmv = group.childRows.reduce((s, r) => s + r.gmv, 0);
 
-    const nameSlug = normalizeSkuCode(c.rawName).slice(0, 14);
-    const parentSku = c.rawParent || c.rawProdCode || nameSlug || `PROD-${rowIndex}`;
-
-    let baseSku = '';
-    if (c.rawSku && c.rawSku !== c.rawProdCode) {
-      baseSku = c.rawSku;
+    let totalUnits = 0;
+    let totalGmv = 0;
+    if (group.parentRow && hasChildren) {
+      totalUnits = group.parentRow.units >= childUnits ? group.parentRow.units : childUnits;
+      totalGmv = group.parentRow.gmv >= childGmv ? group.parentRow.gmv : childGmv;
+    } else if (group.parentRow) {
+      totalUnits = group.parentRow.units;
+      totalGmv = group.parentRow.gmv;
     } else {
-      const parentPart = c.rawParent || nameSlug || c.rawProdCode || `SKU${rowIndex}`;
-      if (c.rawVariant) {
-        const prefix = c.rawVariant.startsWith('-')
-          ? 'M'
-          : c.rawVariant.startsWith('+')
-            ? 'P'
-            : '';
-        const varSlug = `${prefix}${normalizeSkuCode(c.rawVariant) || 'VAR'}`.slice(0, 14);
-        baseSku = `${parentPart}-${varSlug}`;
-      } else {
-        baseSku = parentPart;
-      }
+      totalUnits = childUnits;
+      totalGmv = childGmv;
     }
+
+    const roundedUnits = Math.max(0, Math.round(totalUnits));
+    const roundedGmv = Math.max(0, Math.round(totalGmv));
+    const avgSellingPrice = roundedUnits > 0 ? Math.round(roundedGmv / roundedUnits) : undefined;
+
+    const childHasViews = group.childRows.some((r) => r.views !== undefined);
+    const childHasClicks = group.childRows.some((r) => r.clicks !== undefined);
+    const childHasCartAdds = group.childRows.some((r) => r.cartAdds !== undefined);
+    const childHasConv = group.childRows.some((r) => r.conversionRate !== undefined && r.conversionRate > 0);
+
+    const views =
+      group.parentRow?.views !== undefined && group.parentRow.views > 0
+        ? group.parentRow.views
+        : childHasViews
+          ? group.childRows.reduce((s, r) => s + (r.views || 0), 0)
+          : group.parentRow?.views;
+
+    const clicks =
+      group.parentRow?.clicks !== undefined && group.parentRow.clicks > 0
+        ? group.parentRow.clicks
+        : childHasClicks
+          ? group.childRows.reduce((s, r) => s + (r.clicks || 0), 0)
+          : group.parentRow?.clicks;
+
+    const cartAdds =
+      group.parentRow?.cartAdds !== undefined && group.parentRow.cartAdds > 0
+        ? group.parentRow.cartAdds
+        : childHasCartAdds
+          ? group.childRows.reduce((s, r) => s + (r.cartAdds || 0), 0)
+          : group.parentRow?.cartAdds;
+
+    let conversionRate: number | undefined;
+    if (group.parentRow?.conversionRate !== undefined && group.parentRow.conversionRate > 0) {
+      conversionRate = group.parentRow.conversionRate;
+    } else if (childHasConv) {
+      let weightedSum = 0;
+      let weightTotal = 0;
+      for (const r of group.childRows) {
+        if (r.conversionRate !== undefined && r.conversionRate > 0) {
+          const w = r.views && r.views > 0 ? r.views : r.units > 0 ? r.units : 1;
+          weightedSum += r.conversionRate * w;
+          weightTotal += w;
+        }
+      }
+      conversionRate = weightTotal > 0 ? Number((weightedSum / weightTotal).toFixed(2)) : undefined;
+    } else if (views && views > 0 && roundedUnits > 0) {
+      conversionRate = Number(((roundedUnits / views) * 100).toFixed(2));
+    } else {
+      conversionRate = group.parentRow?.conversionRate;
+    }
+
+    const productName =
+      refRow.rawName ||
+      refRow.rawParent ||
+      refRow.rawProdCode ||
+      refRow.rawSku ||
+      refRow.rawVariant;
+
+    const resolvedParent =
+      refRow.rawParent ||
+      group.childRows.find((r) => r.rawParent)?.rawParent ||
+      '';
+    const resolvedProdCode =
+      refRow.rawProdCode ||
+      group.childRows.find((r) => r.rawProdCode)?.rawProdCode ||
+      '';
+    const resolvedCategory =
+      refRow.rawCategory ||
+      group.childRows.find((r) => r.rawCategory)?.rawCategory ||
+      'Umum';
+
+    const cleanNorm = normalizeSkuCode(productName);
+    const productSlug = cleanNorm
+      ? cleanNorm.length <= 16
+        ? cleanNorm
+        : `${cleanNorm.slice(0, 12)}-${shortTextHash(productName)}`
+      : '';
+
+    const singleVariantSku = !hasChildren ? refRow.rawSku : '';
+    const parentRowSku = group.parentRow?.rawSku || singleVariantSku || '';
+    const baseSku =
+      resolvedParent ||
+      (parentRowSku && parentRowSku !== resolvedProdCode ? parentRowSku : '') ||
+      productSlug ||
+      resolvedProdCode ||
+      `PROD-${rowIndex}`;
 
     let sku = baseSku;
     let suffix = 2;
@@ -814,22 +912,21 @@ export async function parseProductOverviewFile(
     }
     seenSkus.add(sku.toUpperCase());
 
-    const roundedUnits = Math.max(0, Math.round(c.units));
-    const roundedGmv = Math.max(0, Math.round(c.gmv));
+    const parentSku = resolvedParent || resolvedProdCode || sku;
 
     parsed.push({
       id: `${sku}__${rowIndex}`,
       sku,
       parentSku,
-      productName: displayName,
-      category: c.rawCategory || 'Umum',
+      productName,
+      category: resolvedCategory,
       unitsSold: roundedUnits,
       gmv: roundedGmv,
-      sellingPrice: roundedUnits > 0 ? Math.round(roundedGmv / roundedUnits) : undefined,
-      views: c.views,
-      clicks: c.clicks,
-      cartAdds: c.cartAdds,
-      conversionRate: c.conversionRate,
+      sellingPrice: avgSellingPrice,
+      views,
+      clicks,
+      cartAdds,
+      conversionRate,
     });
   }
 

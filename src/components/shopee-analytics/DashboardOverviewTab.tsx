@@ -545,6 +545,8 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
     const bars: {
       key: string;
       label: string;
+      fullLabel: string;
+      hint: string;
       start: number;
       end: number;
       delta: number;
@@ -555,6 +557,8 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
     bars.push({
       key: 'prev',
       label: previousPeriod?.label.split(' ')[0] || 'Lalu',
+      fullLabel: `Laba ${previousPeriod?.label || 'Bulan Lalu'}`,
+      hint: 'Posisi awal laba bersih bulan sebelumnya',
       start: 0,
       end: profitBridge.prevProfit,
       delta: profitBridge.prevProfit,
@@ -565,7 +569,9 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
       const next = running + step.delta;
       bars.push({
         key: step.key,
-        label: step.label,
+        label: step.shortLabel,
+        fullLabel: step.label,
+        hint: step.hint,
         start: running,
         end: next,
         delta: step.delta,
@@ -577,6 +583,8 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
     bars.push({
       key: 'curr',
       label: activePeriod.label.split(' ')[0] || 'Kini',
+      fullLabel: `Laba ${activePeriod.label}`,
+      hint: 'Posisi akhir laba bersih bulan ini',
       start: 0,
       end: profitBridge.currentProfit,
       delta: profitBridge.currentProfit,
@@ -769,15 +777,17 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
         })}
       </div>
 
-      {/* Yang Berubah & Profit Bridge (Kenapa profit berubah?) */}
+      {/* Kenapa Laba Bulan Ini Berubah? */}
       <div className="bg-white border border-slate-200/80 rounded-xl p-5 space-y-4">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-2">
           <div>
             <h3 className="text-sm font-bold text-slate-900">
-              Yang Berubah &amp; Profit Bridge
+              Kenapa Laba Bulan Ini Berubah?
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Dekomposisi selisih laba bersih bulan ini vs periode sebelumnya (volume, harga, fee, iklan, dan produk baru).
+              {previousPeriod
+                ? `Ringkasan komponen omzet, modal barang, potongan Shopee, dan iklan antara ${previousPeriod.label} dan ${activePeriod.label}.`
+                : 'Ringkasan selisih omzet, modal, potongan Shopee, dan iklan terhadap bulan sebelumnya.'}
             </p>
           </div>
           {previousPeriod && (
@@ -792,7 +802,7 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
             <div className="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-slate-200/80 border-y border-slate-100 py-3">
               <div className="pb-3 md:pb-0 md:pr-5">
                 <p className="text-[11px] font-medium text-slate-500">
-                  Profit Delta (MoM)
+                  Selisih Laba Bersih
                 </p>
                 <p
                   className={`text-lg font-bold font-mono tabular-nums mt-0.5 ${
@@ -810,7 +820,7 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
 
               <div className="py-3 md:py-0 md:px-5">
                 <p className="text-[11px] font-medium text-slate-500">
-                  Top Mover SKU
+                  Produk Paling Berpengaruh
                 </p>
                 {profitBridge.topMover ? (
                   <button
@@ -821,25 +831,31 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
                     <p className="text-sm font-bold text-slate-900 group-hover:text-teal-700 truncate">
                       {profitBridge.topMover.productName}
                     </p>
-                    <p
-                      className={`text-xs font-mono tabular-nums font-semibold mt-0.5 ${
-                        (profitBridge.topMover.profitDelta ?? 0) >= 0
-                          ? 'text-teal-600'
-                          : 'text-rose-600'
-                      }`}
-                    >
-                      {(profitBridge.topMover.profitDelta ?? 0) >= 0 ? '+' : ''}
-                      {formatRupiah(profitBridge.topMover.profitDelta ?? 0)} vs bulan lalu
-                    </p>
+                    {profitBridge.topMoverIsMom ? (
+                      <p
+                        className={`text-xs font-mono tabular-nums font-semibold mt-0.5 ${
+                          (profitBridge.topMover.profitDelta ?? 0) >= 0
+                            ? 'text-teal-600'
+                            : 'text-rose-600'
+                        }`}
+                      >
+                        {(profitBridge.topMover.profitDelta ?? 0) >= 0 ? '+' : ''}
+                        {formatRupiah(profitBridge.topMover.profitDelta ?? 0)} vs bulan lalu
+                      </p>
+                    ) : (
+                      <p className="text-xs font-mono tabular-nums font-semibold mt-0.5 text-teal-600">
+                        {formatRupiah(profitBridge.topMover.effectiveNetProfit)} (laba tertinggi bulan ini)
+                      </p>
+                    )}
                   </button>
                 ) : (
-                  <p className="text-xs text-slate-500 mt-1">Belum ada pembanding SKU</p>
+                  <p className="text-xs text-slate-500 mt-1">Belum ada data produk</p>
                 )}
               </div>
 
               <div className="pt-3 md:pt-0 md:pl-5">
                 <p className="text-[11px] font-medium text-slate-500">
-                  Revenue Delta (GMV)
+                  Selisih Omzet (GMV)
                 </p>
                 <p
                   className={`text-lg font-bold font-mono tabular-nums mt-0.5 ${
@@ -856,120 +872,158 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
               </div>
             </div>
 
-            {/* Interactive SVG Waterfall Chart */}
-            <div className="overflow-x-auto pb-1">
-              <div className="min-w-[640px]">
-                <svg viewBox="0 0 800 245" className="w-full h-56 overflow-visible">
-                  {(() => {
-                    const chartTop = 28;
-                    const chartBottom = 200;
-                    const chartHeight = chartBottom - chartTop;
-                    const { minVal, span } = waterfallData;
-                    const yOf = (val: number) =>
-                      chartBottom - ((val - minVal) / span) * chartHeight;
-                    const zeroY = yOf(0);
-                    const colWidth = 800 / waterfallData.bars.length;
-                    const barWidth = Math.min(56, colWidth * 0.56);
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+              {/* Left: Clean Waterfall Chart */}
+              <div className="lg:col-span-7 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+                  <span>Alur perubahan dari laba bulan lalu ke bulan ini</span>
+                  <div className="flex items-center gap-3">
+                    <span className="inline-flex items-center gap-1">
+                      <span className="w-2 h-2 rounded-xs bg-teal-600" />
+                      Menambah laba
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <span className="w-2 h-2 rounded-xs bg-rose-600" />
+                      Mengurangi laba
+                    </span>
+                  </div>
+                </div>
 
-                    return (
-                      <>
-                        {/* Zero baseline */}
-                        <line
-                          x1={10}
-                          x2={790}
-                          y1={zeroY}
-                          y2={zeroY}
-                          stroke="#cbd5e1"
-                          strokeDasharray="3 3"
-                        />
+                <div className="overflow-x-auto pb-1">
+                  <div className="min-w-[520px]">
+                    <svg viewBox="0 0 680 245" className="w-full h-60 overflow-visible">
+                      {(() => {
+                        const chartTop = 32;
+                        const chartBottom = 190;
+                        const chartHeight = chartBottom - chartTop;
+                        const { minVal, span } = waterfallData;
+                        const yOf = (val: number) =>
+                          chartBottom - ((val - minVal) / span) * chartHeight;
+                        const zeroY = yOf(0);
+                        const colWidth = 680 / waterfallData.bars.length;
+                        const barWidth = Math.min(54, colWidth * 0.54);
 
-                        {waterfallData.bars.map((bar, idx) => {
-                          const xCenter = idx * colWidth + colWidth / 2;
-                          const xLeft = xCenter - barWidth / 2;
-                          const yStart = yOf(bar.start);
-                          const yEnd = yOf(bar.end);
-                          const rectY = Math.min(yStart, yEnd);
-                          const rectH = Math.max(4, Math.abs(yEnd - yStart));
-                          const isHovered = hoveredBridgeKey === bar.key;
-
-                          const fill = bar.isTotal
-                            ? bar.key === 'curr'
-                              ? '#0f766e'
-                              : '#334155'
-                            : bar.delta >= 0
-                            ? '#0d9488'
-                            : '#e11d48';
-
-                          const nextBar = waterfallData.bars[idx + 1];
-                          const connectorY = yEnd;
-
-                          return (
-                            <g
-                              key={bar.key}
-                              onMouseEnter={() => setHoveredBridgeKey(bar.key)}
-                              onMouseLeave={() => setHoveredBridgeKey(null)}
-                              className="cursor-pointer"
+                        return (
+                          <>
+                            {/* Zero baseline */}
+                            <line
+                              x1={10}
+                              x2={670}
+                              y1={zeroY}
+                              y2={zeroY}
+                              stroke="#cbd5e1"
+                              strokeDasharray="3 3"
+                            />
+                            <text
+                              x={10}
+                              y={Math.max(12, zeroY - 4)}
+                              className="fill-slate-400 text-[9px] font-mono"
                             >
-                              {nextBar && !nextBar.isTotal && (
-                                <line
-                                  x1={xLeft + barWidth}
-                                  x2={(idx + 1) * colWidth + colWidth / 2 - barWidth / 2}
-                                  y1={connectorY}
-                                  y2={connectorY}
-                                  stroke="#94a3b8"
-                                  strokeWidth="1"
-                                  strokeDasharray="3 3"
-                                />
-                              )}
+                              Rp 0
+                            </text>
 
-                              <rect
-                                x={xLeft}
-                                y={rectY}
-                                width={barWidth}
-                                height={rectH}
-                                rx={5}
-                                fill={fill}
-                                opacity={hoveredBridgeKey && !isHovered ? 0.65 : 1}
-                              />
+                            {waterfallData.bars.map((bar, idx) => {
+                              const xCenter = idx * colWidth + colWidth / 2;
+                              const xLeft = xCenter - barWidth / 2;
+                              const yStart = yOf(bar.start);
+                              const yEnd = yOf(bar.end);
+                              const rectY = Math.min(yStart, yEnd);
+                              const rectH = Math.max(4, Math.abs(yEnd - yStart));
+                              const isHovered = hoveredBridgeKey === bar.key;
+                              const isNegativeBar = bar.delta < 0;
 
-                              <text
-                                x={xCenter}
-                                y={Math.max(14, rectY - 7)}
-                                textAnchor="middle"
-                                className="fill-slate-700 text-[10px] font-mono font-semibold"
-                              >
-                                {bar.isTotal
-                                  ? formatCompactRupiah(bar.delta)
-                                  : `${bar.delta >= 0 ? '+' : ''}${formatCompactRupiah(bar.delta)}`}
-                              </text>
+                              const fill = bar.isTotal
+                                ? bar.key === 'curr'
+                                  ? '#0f766e'
+                                  : '#334155'
+                                : bar.delta >= 0
+                                ? '#0d9488'
+                                : '#e11d48';
 
-                              <text
-                                x={xCenter}
-                                y={224}
-                                textAnchor="middle"
-                                className="fill-slate-600 text-[11px] font-semibold"
-                              >
-                                {bar.label}
-                              </text>
-                            </g>
-                          );
-                        })}
-                      </>
-                    );
-                  })()}
-                </svg>
+                              const nextBar = waterfallData.bars[idx + 1];
+                              const connectorY = yEnd;
+                              const labelY = isNegativeBar
+                                ? Math.min(208, rectY + rectH + 13)
+                                : Math.max(14, rectY - 7);
+
+                              return (
+                                <g
+                                  key={bar.key}
+                                  onMouseEnter={() => setHoveredBridgeKey(bar.key)}
+                                  onMouseLeave={() => setHoveredBridgeKey(null)}
+                                  className="cursor-pointer"
+                                >
+                                  {nextBar && (
+                                    <line
+                                      x1={xLeft + barWidth}
+                                      x2={(idx + 1) * colWidth + colWidth / 2 - barWidth / 2}
+                                      y1={connectorY}
+                                      y2={connectorY}
+                                      stroke="#cbd5e1"
+                                      strokeWidth="1"
+                                      strokeDasharray="3 3"
+                                    />
+                                  )}
+
+                                  <rect
+                                    x={xLeft}
+                                    y={rectY}
+                                    width={barWidth}
+                                    height={rectH}
+                                    rx={4}
+                                    fill={fill}
+                                    opacity={hoveredBridgeKey && !isHovered ? 0.45 : 1}
+                                  />
+
+                                  <text
+                                    x={xCenter}
+                                    y={labelY}
+                                    textAnchor="middle"
+                                    className={`text-[10px] font-mono font-semibold ${
+                                      bar.isTotal
+                                        ? 'fill-slate-800'
+                                        : isNegativeBar
+                                        ? 'fill-rose-700'
+                                        : 'fill-teal-700'
+                                    }`}
+                                  >
+                                    {bar.isTotal
+                                      ? formatCompactRupiah(bar.delta)
+                                      : `${bar.delta >= 0 ? '+' : ''}${formatCompactRupiah(bar.delta)}`}
+                                  </text>
+
+                                  <text
+                                    x={xCenter}
+                                    y={228}
+                                    textAnchor="middle"
+                                    className="fill-slate-600 text-[11px] font-semibold"
+                                  >
+                                    {bar.label}
+                                  </text>
+                                </g>
+                              );
+                            })}
+                          </>
+                        );
+                      })()}
+                    </svg>
+                  </div>
+                </div>
 
                 {hoveredBridgeKey && (
-                  <div className="mt-1 px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs inline-flex items-center gap-2 font-mono tabular-nums">
+                  <div className="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs inline-flex flex-wrap items-center gap-2 font-mono tabular-nums">
                     {(() => {
                       const b = waterfallData.bars.find((x) => x.key === hoveredBridgeKey);
                       if (!b) return null;
                       return (
                         <>
-                          <span className="font-sans font-semibold">{b.label}:</span>
+                          <span className="font-sans font-semibold">{b.fullLabel}:</span>
                           <span>
                             {!b.isTotal && b.delta >= 0 ? '+' : ''}
                             {formatRupiah(b.delta)}
+                          </span>
+                          <span className="font-sans text-slate-300 text-[11px]">
+                            ({b.hint})
                           </span>
                         </>
                       );
@@ -977,11 +1031,62 @@ export const DashboardOverviewTab: React.FC<DashboardOverviewTabProps> = ({
                   </div>
                 )}
               </div>
+
+              {/* Right: Clear 4-Step Breakdown List */}
+              <div className="lg:col-span-5 border border-slate-200/80 rounded-xl divide-y divide-slate-100 bg-slate-50/40">
+                <div className="px-4 py-2.5 flex items-center justify-between text-[11px] font-semibold text-slate-500">
+                  <span>Rincian Perubahan per Komponen</span>
+                  <span>Dampak ke Laba</span>
+                </div>
+
+                {profitBridge.steps.map((step) => {
+                  const isGood = step.delta >= 0;
+                  const isHighlighted = hoveredBridgeKey === step.key;
+                  return (
+                    <div
+                      key={step.key}
+                      onMouseEnter={() => setHoveredBridgeKey(step.key)}
+                      onMouseLeave={() => setHoveredBridgeKey(null)}
+                      className={`px-4 py-2.5 flex items-center justify-between gap-3 transition-colors cursor-pointer ${
+                        isHighlighted ? 'bg-teal-50/70' : 'hover:bg-white'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-slate-800">{step.label}</p>
+                        <p className="text-[11px] font-mono tabular-nums text-slate-500 mt-0.5">
+                          {formatCompactRupiah(step.prevValue)} → {formatCompactRupiah(step.currValue)}
+                        </p>
+                        <p className="text-[10px] text-slate-400 truncate mt-0.5">{step.hint}</p>
+                      </div>
+                      <span
+                        className={`text-xs font-mono tabular-nums font-bold shrink-0 ${
+                          isGood ? 'text-teal-700' : 'text-rose-600'
+                        }`}
+                      >
+                        {step.delta >= 0 ? '+' : ''}
+                        {formatRupiah(step.delta)}
+                      </span>
+                    </div>
+                  );
+                })}
+
+                <div className="px-4 py-2.5 bg-white rounded-b-xl flex items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-slate-700">Total Perubahan Laba</span>
+                  <span
+                    className={`font-mono tabular-nums font-bold ${
+                      profitBridge.profitDelta >= 0 ? 'text-teal-700' : 'text-rose-600'
+                    }`}
+                  >
+                    {profitBridge.profitDelta >= 0 ? '+' : ''}
+                    {formatRupiah(profitBridge.profitDelta)}
+                  </span>
+                </div>
+              </div>
             </div>
           </>
         ) : (
           <div className="p-4 rounded-lg bg-slate-50 border border-slate-200/70 text-xs text-slate-600">
-            Profit Bridge membutuhkan minimal 1 periode sebelumnya sebagai pembanding. Pilih bulan kedua atau lebih baru untuk melihat dekomposisi perubahan profit.
+            Perbandingan laba membutuhkan minimal 2 bulan laporan tersimpan. Pilih bulan kedua atau lebih baru untuk melihat rincian perubahan laba dibanding bulan sebelumnya.
           </div>
         )}
       </div>

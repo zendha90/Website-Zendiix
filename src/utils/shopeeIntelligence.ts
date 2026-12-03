@@ -341,9 +341,13 @@ export function evaluatePeriodWithSettings(
 }
 
 export interface ProfitBridgeStep {
-  key: 'volume' | 'price' | 'fee' | 'ads' | 'new_products' | 'other';
+  key: 'gmv' | 'cogs' | 'fee' | 'ads';
   label: string;
+  shortLabel: string;
+  prevValue: number;
+  currValue: number;
   delta: number;
+  hint: string;
 }
 
 export interface ProfitBridgeResult {
@@ -352,6 +356,7 @@ export interface ProfitBridgeResult {
   profitDelta: number;
   revenueDelta: number;
   topMover: EvaluatedProduct | null;
+  topMoverIsMom: boolean;
   steps: ProfitBridgeStep[];
 }
 
@@ -364,69 +369,105 @@ export function computeProfitBridge(
   if (!activePeriod || !previousPeriod) return null;
 
   const prevEval = evaluatePeriodWithSettings(previousPeriod, null, settings);
-  const prevProfit = prevEval.effectiveNetProfit;
-  const currentProfit = activeEval.effectiveNetProfit;
+  const prevProfit = Math.round(prevEval.effectiveNetProfit);
+  const currentProfit = Math.round(activeEval.effectiveNetProfit);
   const profitDelta = currentProfit - prevProfit;
-  const revenueDelta = activePeriod.totalGmv - previousPeriod.totalGmv;
-
-  const prevByKey = new Map<string, EvaluatedProduct>();
-  for (const pp of prevEval.products) {
-    prevByKey.set(productLookupKey(pp), pp);
-  }
-
-  let volumeDelta = 0;
-  let priceDelta = 0;
-  let feeDelta = 0;
-  let adsDelta = 0;
-  let newProductsDelta = 0;
+  const revenueDelta = Math.round(activePeriod.totalGmv - previousPeriod.totalGmv);
 
   let topMover: EvaluatedProduct | null = null;
   let maxAbsDelta = -1;
+  let topCurrentProduct: EvaluatedProduct | null = null;
+  let maxCurrentAbs = -1;
 
   for (const cur of activeEval.products) {
     if (cur.profitDelta !== null && Math.abs(cur.profitDelta) > maxAbsDelta) {
       maxAbsDelta = Math.abs(cur.profitDelta);
       topMover = cur;
     }
-
-    const prev = prevByKey.get(productLookupKey(cur));
-    if (!prev) {
-      newProductsDelta += cur.effectiveNetProfit;
-      continue;
+    if (Math.abs(cur.effectiveNetProfit) > maxCurrentAbs) {
+      maxCurrentAbs = Math.abs(cur.effectiveNetProfit);
+      topCurrentProduct = cur;
     }
-
-    const prevPrice = prev.unitsSold > 0 ? prev.gmv / prev.unitsSold : cur.effectiveSellingPrice;
-    const curPrice = cur.unitsSold > 0 ? cur.gmv / cur.unitsSold : cur.effectiveSellingPrice;
-    const prevUnitCogs = prev.unitsSold > 0 ? prev.totalHpp / prev.unitsSold : prev.hppUnit;
-    const prevFeeRate = prev.gmv > 0 ? prev.effectiveFee / prev.gmv : settings.manualDeductionPct / 100;
-    const prevUnitMarginExAds = prevPrice * (1 - prevFeeRate) - prevUnitCogs;
-
-    volumeDelta += (cur.unitsSold - prev.unitsSold) * prevUnitMarginExAds;
-    priceDelta += cur.unitsSold * (curPrice - prevPrice);
-    feeDelta += prev.effectiveFee - cur.effectiveFee;
-    adsDelta += prev.effectiveAdSpend - cur.effectiveAdSpend;
   }
 
-  // Account for discontinued products + unallocated store ad/deduction variances in "Lain-lain"
-  const roundedSteps: ProfitBridgeStep[] = [
-    { key: 'volume', label: 'Volume', delta: Math.round(volumeDelta) },
-    { key: 'price', label: 'Harga', delta: Math.round(priceDelta) },
-    { key: 'fee', label: 'Fee marketplace', delta: Math.round(feeDelta) },
-    { key: 'ads', label: 'Iklan', delta: Math.round(adsDelta) },
-    { key: 'new_products', label: 'Produk baru', delta: Math.round(newProductsDelta) },
-  ];
+  const prevProdAdSum = prevEval.products.reduce((s, p) => s + p.effectiveAdSpend, 0);
+  const curProdAdSum = activeEval.products.reduce((s, p) => s + p.effectiveAdSpend, 0);
+  const prevAds = Math.round(prevProdAdSum > 0 ? prevProdAdSum : previousPeriod.adSpend);
+  const curAds = Math.round(curProdAdSum > 0 ? curProdAdSum : activePeriod.adSpend);
 
-  const explained = roundedSteps.reduce((s, st) => s + st.delta, 0);
-  const otherDelta = Math.round(profitDelta - explained);
-  roundedSteps.push({ key: 'other', label: 'Lain-lain', delta: otherDelta });
+  const prevGmv = Math.round(previousPeriod.totalGmv);
+  const curGmv = Math.round(activePeriod.totalGmv);
+  const prevCogs = Math.round(previousPeriod.totalCogs);
+  const curCogs = Math.round(activePeriod.totalCogs);
+
+  // Algebraic identity so the 4 P&L drivers always sum 100% identically to profitDelta
+  const prevDeductions = prevGmv - prevProfit - prevCogs - prevAds;
+  const curDeductions = curGmv - currentProfit - curCogs - curAds;
+
+  const gmvImpact = curGmv - prevGmv;
+  const cogsImpact = prevCogs - curCogs;
+  const feeImpact = prevDeductions - curDeductions;
+  const adsImpact = prevAds - curAds;
+
+  const steps: ProfitBridgeStep[] = [
+    {
+      key: 'gmv',
+      label: 'Perubahan Omzet (GMV)',
+      shortLabel: 'Omzet',
+      prevValue: prevGmv,
+      currValue: curGmv,
+      delta: gmvImpact,
+      hint:
+        gmvImpact >= 0
+          ? 'Penjualan kotor naik dibanding bulan lalu'
+          : 'Penjualan kotor turun dibanding bulan lalu',
+    },
+    {
+      key: 'cogs',
+      label: 'Perubahan Modal (HPP)',
+      shortLabel: 'Modal HPP',
+      prevValue: prevCogs,
+      currValue: curCogs,
+      delta: cogsImpact,
+      hint:
+        cogsImpact >= 0
+          ? 'Beban modal barang berkurang (menghemat laba)'
+          : 'Beban modal barang bertambah seiring penjualan',
+    },
+    {
+      key: 'fee',
+      label: 'Perubahan Potongan Shopee',
+      shortLabel: 'Potongan',
+      prevValue: prevDeductions,
+      currValue: curDeductions,
+      delta: feeImpact,
+      hint:
+        feeImpact >= 0
+          ? 'Total potongan admin/layanan Shopee lebih rendah'
+          : 'Total potongan admin/layanan Shopee lebih tinggi',
+    },
+    {
+      key: 'ads',
+      label: 'Perubahan Biaya Iklan',
+      shortLabel: 'Iklan',
+      prevValue: prevAds,
+      currValue: curAds,
+      delta: adsImpact,
+      hint:
+        adsImpact >= 0
+          ? 'Pengeluaran iklan lebih hemat dari bulan lalu'
+          : 'Pengeluaran iklan meningkat dari bulan lalu',
+    },
+  ];
 
   return {
     prevProfit,
     currentProfit,
     profitDelta,
     revenueDelta,
-    topMover,
-    steps: roundedSteps,
+    topMover: topMover || topCurrentProduct,
+    topMoverIsMom: Boolean(topMover),
+    steps,
   };
 }
 
