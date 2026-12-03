@@ -432,13 +432,25 @@ export async function parseProductOverviewFile(
   }
 
   const headers = bestTable.headers;
-  const colSku = findColumnKey(headers, ['kode variasi', 'sku variasi', 'variant sku', 'kode produk', 'id produk'], ['sku']);
-  const colParentSku = findColumnKey(headers, ['sku induk', 'parent sku', 'kode induk']);
-  const colName = findColumnKey(
+  const colSku = findColumnKey(
     headers,
-    ['nama produk', 'product name', 'nama barang', 'nama variasi'],
-    ['produk', 'product']
+    ['sku variasi', 'variant sku', 'et_title_variation_sku', 'kode variasi'],
+    ['sku', 'kode barang']
   );
+  const colParentSku = findColumnKey(headers, ['sku induk', 'parent sku', 'et_title_parent_sku', 'kode induk']);
+  const colProductCode = findColumnKey(headers, ['kode produk', 'id produk', 'product id']);
+  const colName =
+    findColumnKey(
+      headers,
+      ['nama produk', 'product name', 'nama barang', 'et_title_product_name'],
+      ['produk', 'product']
+    ) || findColumnKey(headers, ['nama variasi', 'variation name']);
+  const colVariantRaw = findColumnKey(
+    headers,
+    ['nama variasi', 'variation name', 'varian', 'variant'],
+    ['variasi']
+  );
+  const colVariantName = colVariantRaw && colVariantRaw !== colName ? colVariantRaw : null;
   const colDate = findColumnKey(headers, ['tanggal', 'date', 'waktu'], ['tgl']);
 
   // Shopee "productoverview" export has a Tanggal column with aggregate daily metrics and NO product/SKU column
@@ -673,47 +685,151 @@ export async function parseProductOverviewFile(
     };
   }
 
-  const parsed: Omit<ProductMonthlySale, 'hppUnit' | 'totalHpp' | 'netMarginEstimate' | 'marginPercent' | 'matchedStatus'>[] = [];
-  let rowIndex = 0;
+  const cleanPlaceholder = (val: unknown): string => {
+    const s = String(val ?? '').replace(/\s+/g, ' ').trim();
+    if (!s) return '';
+    const lower = s.toLowerCase();
+    if (
+      lower === '-' ||
+      lower === '--' ||
+      lower === '---' ||
+      lower === 'n/a' ||
+      lower === 'na' ||
+      lower === 'null' ||
+      lower === 'undefined'
+    ) {
+      return '';
+    }
+    return s;
+  };
+
+  interface RawCandidateRow {
+    rawName: string;
+    rawVariant: string;
+    rawSku: string;
+    rawParent: string;
+    rawProdCode: string;
+    rawCategory: string;
+    units: number;
+    gmv: number;
+    views?: number;
+    clicks?: number;
+    cartAdds?: number;
+    conversionRate?: number;
+    groupKey: string;
+    isChildVariant: boolean;
+  }
+
+  const candidates: RawCandidateRow[] = [];
+  const groupsWithChildren = new Set<string>();
 
   for (const row of bestTable.rawRows) {
     const values = Object.values(row);
     if (isSummaryTotalRow(values)) continue;
 
-    const rawName = colName ? String(row[colName] ?? '').trim() : '';
-    const rawSku = colSku ? String(row[colSku] ?? '').trim() : '';
-    const rawParent = colParentSku ? String(row[colParentSku] ?? '').trim() : '';
-    const rawCategory = colCategory ? String(row[colCategory] ?? '').trim() : '';
+    const rawName = cleanPlaceholder(colName ? row[colName] : '');
+    const rawVariant = cleanPlaceholder(colVariantName ? row[colVariantName] : '');
+    const rawSku = cleanPlaceholder(colSku ? row[colSku] : '');
+    const rawParent = cleanPlaceholder(colParentSku ? row[colParentSku] : '');
+    const rawProdCode = cleanPlaceholder(colProductCode ? row[colProductCode] : '');
+    const rawCategory = cleanPlaceholder(colCategory ? row[colCategory] : '');
     const units = colUnits ? parseIndoNumber(row[colUnits]) : 0;
     const gmv = colGmv ? parseIndoNumber(row[colGmv]) : 0;
 
-    if (!rawName && !rawSku) continue;
+    if (!rawName && !rawVariant && !rawSku && !rawParent && !rawProdCode) continue;
     if (units === 0 && gmv === 0) continue;
 
+    const groupKey = (rawProdCode || rawParent || rawName).toLowerCase();
+    const isChildVariant =
+      Boolean(rawVariant) ||
+      Boolean(rawSku && rawSku !== rawParent && rawSku !== rawProdCode);
+
+    if (groupKey && isChildVariant) {
+      groupsWithChildren.add(groupKey);
+    }
+
+    candidates.push({
+      rawName,
+      rawVariant,
+      rawSku,
+      rawParent,
+      rawProdCode,
+      rawCategory,
+      units,
+      gmv,
+      views: colViews ? Math.max(0, Math.round(parseIndoNumber(row[colViews]))) : undefined,
+      clicks: colClicks ? Math.max(0, Math.round(parseIndoNumber(row[colClicks]))) : undefined,
+      cartAdds: colCartAdds ? Math.max(0, Math.round(parseIndoNumber(row[colCartAdds]))) : undefined,
+      conversionRate: colConv ? parseIndoPercent(row[colConv]) : undefined,
+      groupKey,
+      isChildVariant,
+    });
+  }
+
+  const parsed: Omit<ProductMonthlySale, 'hppUnit' | 'totalHpp' | 'netMarginEstimate' | 'marginPercent' | 'matchedStatus'>[] = [];
+  const seenSkus = new Set<string>();
+  let rowIndex = 0;
+
+  for (const c of candidates) {
+    // Shopee parentskudetail includes BOTH a parent summary row (Nama Variasi = "-")
+    // AND individual variation sub-rows below it. Skip the parent summary row when child variations exist
+    // so GMV and unitsSold are never double-counted.
+    if (c.groupKey && groupsWithChildren.has(c.groupKey) && !c.isChildVariant) {
+      continue;
+    }
+
     rowIndex += 1;
-    const sku = rawSku || rawParent || `SKU-${rowIndex}`;
-    const parentSku = rawParent || sku;
-    const productName = rawName || sku;
-    const roundedUnits = Math.max(0, Math.round(units));
-    const roundedGmv = Math.max(0, Math.round(gmv));
-    const views = colViews ? Math.max(0, Math.round(parseIndoNumber(row[colViews]))) : undefined;
-    const clicks = colClicks ? Math.max(0, Math.round(parseIndoNumber(row[colClicks]))) : undefined;
-    const cartAdds = colCartAdds ? Math.max(0, Math.round(parseIndoNumber(row[colCartAdds]))) : undefined;
-    const conversionRate = colConv ? parseIndoPercent(row[colConv]) : undefined;
+
+    const displayName =
+      c.rawName && c.rawVariant && !c.rawName.toLowerCase().includes(c.rawVariant.toLowerCase())
+        ? `${c.rawName} - ${c.rawVariant}`
+        : c.rawName || c.rawVariant || c.rawSku || c.rawParent || c.rawProdCode;
+
+    const nameSlug = normalizeSkuCode(c.rawName).slice(0, 14);
+    const parentSku = c.rawParent || c.rawProdCode || nameSlug || `PROD-${rowIndex}`;
+
+    let baseSku = '';
+    if (c.rawSku && c.rawSku !== c.rawProdCode) {
+      baseSku = c.rawSku;
+    } else {
+      const parentPart = c.rawParent || nameSlug || c.rawProdCode || `SKU${rowIndex}`;
+      if (c.rawVariant) {
+        const prefix = c.rawVariant.startsWith('-')
+          ? 'M'
+          : c.rawVariant.startsWith('+')
+            ? 'P'
+            : '';
+        const varSlug = `${prefix}${normalizeSkuCode(c.rawVariant) || 'VAR'}`.slice(0, 14);
+        baseSku = `${parentPart}-${varSlug}`;
+      } else {
+        baseSku = parentPart;
+      }
+    }
+
+    let sku = baseSku;
+    let suffix = 2;
+    while (seenSkus.has(sku.toUpperCase())) {
+      sku = `${baseSku}-${suffix}`;
+      suffix += 1;
+    }
+    seenSkus.add(sku.toUpperCase());
+
+    const roundedUnits = Math.max(0, Math.round(c.units));
+    const roundedGmv = Math.max(0, Math.round(c.gmv));
 
     parsed.push({
       id: `${sku}__${rowIndex}`,
       sku,
       parentSku,
-      productName,
-      category: rawCategory || 'Umum',
+      productName: displayName,
+      category: c.rawCategory || 'Umum',
       unitsSold: roundedUnits,
       gmv: roundedGmv,
       sellingPrice: roundedUnits > 0 ? Math.round(roundedGmv / roundedUnits) : undefined,
-      views,
-      clicks,
-      cartAdds,
-      conversionRate,
+      views: c.views,
+      clicks: c.clicks,
+      cartAdds: c.cartAdds,
+      conversionRate: c.conversionRate,
     });
   }
 
@@ -1015,17 +1131,21 @@ export async function parseMasterPriceFile(file: File): Promise<ParsedFileResult
 
     for (const row of table.rawRows) {
       if (isSummaryTotalRow(Object.values(row))) continue;
-      const rawSku = colSku ? String(row[colSku] ?? '').trim() : '';
-      const rawParent = colParent ? String(row[colParent] ?? '').trim() : '';
-      const rawName = colName ? String(row[colName] ?? '').trim() : '';
-      const rawCat = colCat ? String(row[colCat] ?? '').trim() : '';
+      const cleanVal = (v: unknown) => {
+        const s = String(v ?? '').trim();
+        return s === '-' || s === '--' || s === '---' ? '' : s;
+      };
+      const rawSku = colSku ? cleanVal(row[colSku]) : '';
+      const rawParent = colParent ? cleanVal(row[colParent]) : '';
+      const rawName = colName ? cleanVal(row[colName]) : '';
+      const rawCat = colCat ? cleanVal(row[colCat]) : '';
       const hppVal = colHpp ? parseIndoNumber(row[colHpp]) : 0;
       const sellVal = colSell ? parseIndoNumber(row[colSell]) : 0;
 
       if (!rawName && !rawSku) continue;
       if (hppVal <= 0 && sellVal <= 0) continue;
 
-      const sku = rawSku || rawParent || normalizeKeyToken(rawName).toUpperCase().slice(0, 24);
+      const sku = rawSku || rawParent || normalizeKeyToken(rawName).toUpperCase().replace(/\s+/g, '-').slice(0, 24);
       const id = sku.toUpperCase();
 
       itemMap.set(id, {
@@ -1224,6 +1344,55 @@ function normalizeSkuCode(sku: string): string {
     .replace(/[^A-Z0-9]/g, '');
 }
 
+const SHOPEE_TITLE_STOPWORDS = new Set([
+  'softlens',
+  'soflens',
+  'lens',
+  'lensa',
+  'mata',
+  'promo',
+  'beli',
+  'gratis',
+  'b1g1',
+  'free',
+  'new',
+  'murah',
+  'ori',
+  'original',
+  'korea',
+  'natural',
+  'normal',
+  'minus',
+  'beda',
+  'diameter',
+  'mm',
+  'pcs',
+  'ml',
+  'box',
+  'pasang',
+  'warna',
+  'untuk',
+  'dan',
+  'atau',
+  'dengan',
+  'yang',
+  'isi',
+  'set',
+  'best',
+  'seller',
+]);
+
+function extractBaseProductName(name: string): string {
+  const trimmed = String(name || '').trim();
+  const dashSplit = trimmed.split(/\s+-\s+/);
+  return dashSplit[0]?.trim() || trimmed;
+}
+
+function isPlaceholderSku(sku: string): boolean {
+  const s = String(sku || '').trim().toUpperCase();
+  return !s || s === '-' || s === '--' || s === '---' || s.startsWith('SKU-');
+}
+
 /**
  * Match SKU / Product Name against Master HPP & Katalog (Exact -> Normalized -> Fuzzy)
  */
@@ -1237,27 +1406,37 @@ export function matchProductHpp(
     return { hppUnit: 0, category: 'Umum', matchedStatus: 'unmatched' };
   }
 
-  const skuUpper = sku.trim().toUpperCase();
-  const parentUpper = parentSku.trim().toUpperCase();
+  const skuUpper = isPlaceholderSku(sku) ? '' : sku.trim().toUpperCase();
+  const parentUpper = isPlaceholderSku(parentSku) ? '' : parentSku.trim().toUpperCase();
   const nameLower = productName.trim().toLowerCase();
+  const baseNameLower = extractBaseProductName(productName).toLowerCase();
 
   // 1. Exact SKU match
-  const exact = masterCogs.find(
-    (m) => m.sku.trim().toUpperCase() === skuUpper || (parentUpper && m.sku.trim().toUpperCase() === parentUpper)
-  );
-  if (exact) {
-    return { hppUnit: exact.hpp, category: exact.category || 'Umum', matchedStatus: 'exact' };
+  if (skuUpper || parentUpper) {
+    const exact = masterCogs.find((m) => {
+      const mSku = m.sku.trim().toUpperCase();
+      return (skuUpper && mSku === skuUpper) || (parentUpper && mSku === parentUpper);
+    });
+    if (exact) {
+      return { hppUnit: exact.hpp, category: exact.category || 'Umum', matchedStatus: 'exact' };
+    }
   }
 
-  // 2. Normalized SKU or Exact Product Name match
-  const normSku = normalizeSkuCode(sku);
-  const normParent = normalizeSkuCode(parentSku);
-  const normalizedMatch = masterCogs.find(
-    (m) =>
-      (normSku && normalizeSkuCode(m.sku) === normSku) ||
-      (normParent && normalizeSkuCode(m.parentSku) === normParent) ||
-      (nameLower && m.productName.trim().toLowerCase() === nameLower)
-  );
+  // 2. Normalized SKU or Exact Product Name / Base Name match
+  const normSku = skuUpper ? normalizeSkuCode(skuUpper) : '';
+  const normParent = parentUpper ? normalizeSkuCode(parentUpper) : '';
+  const normalizedMatch = masterCogs.find((m) => {
+    const mSkuNorm = normalizeSkuCode(m.sku);
+    const mParentNorm = normalizeSkuCode(m.parentSku);
+    const mNameLower = m.productName.trim().toLowerCase();
+    const mBaseLower = extractBaseProductName(m.productName).toLowerCase();
+    return (
+      (normSku && mSkuNorm === normSku) ||
+      (normParent && (mSkuNorm === normParent || mParentNorm === normParent)) ||
+      (nameLower && mNameLower === nameLower) ||
+      (baseNameLower && (mNameLower === baseNameLower || mBaseLower === baseNameLower))
+    );
+  });
   if (normalizedMatch) {
     return {
       hppUnit: normalizedMatch.hpp,
@@ -1266,28 +1445,63 @@ export function matchProductHpp(
     };
   }
 
-  // 3. Token-based Fuzzy Product Name match
-  const targetTokens = new Set(normalizeKeyToken(productName).split(' ').filter((t) => t.length >= 2));
-  if (targetTokens.size > 0) {
+  // 3. Token-based Fuzzy & Base-Title Containment Match
+  const baseForTokens = extractBaseProductName(productName);
+  const fullTokens = new Set(normalizeKeyToken(productName).split(' ').filter((t) => t.length >= 2));
+  const baseTokens = new Set(normalizeKeyToken(baseForTokens).split(' ').filter((t) => t.length >= 2));
+  const targetDistinctive = new Set(
+    Array.from(baseTokens).filter((t) => !SHOPEE_TITLE_STOPWORDS.has(t) && !/^\d+$/.test(t))
+  );
+
+  if (baseTokens.size > 0 || fullTokens.size > 0) {
     let bestItem: MasterCogsItem | null = null;
     let bestScore = 0;
 
     for (const item of masterCogs) {
-      const candTokens = normalizeKeyToken(item.productName).split(' ').filter((t) => t.length >= 2);
+      const candBase = extractBaseProductName(item.productName);
+      const candTokens = normalizeKeyToken(candBase).split(' ').filter((t) => t.length >= 2);
       if (candTokens.length === 0) continue;
-      let hits = 0;
+
+      let hitsFull = 0;
       for (const ct of candTokens) {
-        if (targetTokens.has(ct)) hits++;
+        if (fullTokens.has(ct)) hitsFull++;
       }
-      const union = new Set([...targetTokens, ...candTokens]).size;
-      const jaccard = union > 0 ? hits / union : 0;
-      if (jaccard > bestScore) {
-        bestScore = jaccard;
+      let hitsBase = 0;
+      for (const ct of candTokens) {
+        if (baseTokens.has(ct)) hitsBase++;
+      }
+
+      const unionFull = new Set([...fullTokens, ...candTokens]).size;
+      const unionBase = new Set([...baseTokens, ...candTokens]).size;
+      const jaccard = Math.max(
+        unionFull > 0 ? hitsFull / unionFull : 0,
+        unionBase > 0 ? hitsBase / unionBase : 0
+      );
+
+      // Distinctive containment check for long SEO Shopee product titles vs concise Master HPP names
+      const candDistinctive = candTokens.filter((t) => !SHOPEE_TITLE_STOPWORDS.has(t) && !/^\d+$/.test(t));
+      let distinctiveHits = 0;
+      for (const dt of candDistinctive) {
+        if (targetDistinctive.has(dt)) distinctiveHits++;
+      }
+      const distinctiveRatio =
+        candDistinctive.length > 0 && targetDistinctive.size > 0
+          ? distinctiveHits / Math.min(candDistinctive.length, targetDistinctive.size)
+          : 0;
+
+      const qualifiesContainment =
+        (distinctiveHits >= 2 && distinctiveRatio >= 0.75) ||
+        (candDistinctive.length === 1 && targetDistinctive.size === 1 && distinctiveHits === 1);
+
+      const effectiveScore = qualifiesContainment ? Math.max(jaccard, 0.5 + distinctiveRatio * 0.4) : jaccard;
+
+      if (effectiveScore > bestScore && (jaccard >= 0.45 || qualifiesContainment)) {
+        bestScore = effectiveScore;
         bestItem = item;
       }
     }
 
-    if (bestItem && bestScore >= 0.45) {
+    if (bestItem) {
       return {
         hppUnit: bestItem.hpp,
         category: bestItem.category || 'Umum',

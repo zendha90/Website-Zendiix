@@ -268,7 +268,7 @@ export const MonthlyUploadModal: React.FC<MonthlyUploadModalProps> = ({
         const marginPercent = raw.gmv > 0 ? (netMarginEstimate / raw.gmv) * 100 : 0;
 
         products.push({
-          id: `${periodId}_${raw.sku || idx}`,
+          id: `${periodId}_${raw.sku || 'ITEM'}_${idx}`,
           sku: raw.sku,
           parentSku: raw.parentSku,
           productName: raw.productName,
