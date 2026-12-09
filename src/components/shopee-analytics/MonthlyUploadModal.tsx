@@ -287,7 +287,9 @@ export const MonthlyUploadModal: React.FC<MonthlyUploadModalProps> = ({
       );
 
       for (const prodFile of productFilesToParse) {
-        const prodRes = await parseProductOverviewFile(prodFile);
+        const prodRes = await parseProductOverviewFile(prodFile, {
+          masterCogs: activeMaster,
+        });
         warnings.push(...prodRes.warnings);
         if (prodRes.reportKind === 'daily_overview' && prodRes.dailyOverview) {
           dailyOverview = prodRes.dailyOverview;
@@ -337,14 +339,31 @@ export const MonthlyUploadModal: React.FC<MonthlyUploadModalProps> = ({
             parentSku: raw.parentSku,
             productCode: raw.productCode,
             productName: raw.productName,
+            status: raw.status,
             category: raw.category && raw.category !== 'Umum' ? raw.category : match.category,
             unitsSold: raw.unitsSold,
+            readyToShipUnits: raw.readyToShipUnits,
             gmv: raw.gmv,
+            readyToShipGmv: raw.readyToShipGmv,
+            orders: raw.orders,
+            readyToShipOrders: raw.readyToShipOrders,
+            buyers: raw.buyers,
             sellingPrice: raw.sellingPrice,
             views: raw.views,
+            uniqueViews: raw.uniqueViews,
             clicks: raw.clicks,
             cartAdds: raw.cartAdds,
+            cartVisitors: raw.cartVisitors,
+            cartConversionPct: raw.cartConversionPct,
+            clickRate: raw.clickRate,
+            cartRate: raw.cartRate,
             conversionRate: raw.conversionRate,
+            repeatRate: raw.repeatRate,
+            bounceVisitors: raw.bounceVisitors,
+            bounceRate: raw.bounceRate,
+            searchClicks: raw.searchClicks,
+            likes: raw.likes,
+            variations: raw.variations,
             hppUnit: match.hppUnit,
             totalHpp,
             netMarginEstimate,

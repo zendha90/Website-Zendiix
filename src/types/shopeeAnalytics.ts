@@ -220,25 +220,54 @@ export interface TrafficChannelStat {
 
 export type HppMatchStatus = 'exact' | 'normalized' | 'fuzzy' | 'unmatched';
 
+export interface ProductVariationItem {
+  variationId: string;
+  variationName: string;
+  variationSku?: string;
+  status?: string;
+  unitsSold: number;
+  readyToShipUnits?: number;
+  gmv: number;
+  readyToShipGmv?: number;
+  buyers?: number;
+  cartVisitors?: number;
+  cartAdds?: number;
+  repeatRate?: number;
+}
+
 export interface ProductMonthlySale {
   id: string;
   sku: string;
   parentSku: string;
   productCode?: string;
   productName: string;
+  status?: string;
   category: string;
   unitsSold: number;
+  readyToShipUnits?: number;
   gmv: number;
+  readyToShipGmv?: number;
+  orders?: number;
+  readyToShipOrders?: number;
+  buyers?: number;
   hppUnit: number;
   totalHpp: number;
   sellingPrice?: number;
   views?: number;
+  uniqueViews?: number;
   clicks?: number;
   cartAdds?: number;
+  cartVisitors?: number;
+  cartConversionPct?: number;
   clickRate?: number;
   cartRate?: number;
   conversionRate?: number;
   repeatRate?: number;
+  bounceVisitors?: number;
+  bounceRate?: number;
+  searchClicks?: number;
+  likes?: number;
+  variations?: ProductVariationItem[];
   adRevenue?: number;
   roas?: number;
   adImpressions?: number;

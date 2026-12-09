@@ -1,4 +1,5 @@
 import * as XLSX from 'xlsx';
+import Papa from 'papaparse';
 import {
   AdCampaignItem,
   AdCampaignStats,
@@ -12,6 +13,7 @@ import {
   MasterCogsItem,
   MonthlyFinancialKPIs,
   ProductMonthlySale,
+  ProductVariationItem,
   ShopStats,
   StoreFunnelMetrics,
 } from '../types/shopeeAnalytics';
@@ -150,7 +152,7 @@ export function parseIndoPercent(raw: unknown): number {
   }
   const str = String(raw || '').trim();
   if (!str) return 0;
-  const val = parseIndoNumber(str.replace(',', '.'));
+  const val = parseIndoNumber(str);
   if (!str.includes('%') && val > 0 && val < 1) {
     return Number((val * 100).toFixed(2));
   }
@@ -216,77 +218,99 @@ export interface SheetTable {
   matrix: unknown[][];
 }
 
+function buildTableFromMatrix(
+  sheetName: string,
+  matrix: unknown[][],
+  expectedKeywords: string[]
+): SheetTable | null {
+  if (!matrix || matrix.length === 0) return null;
+
+  // Scan top 30 rows to detect real header row (skipping Shopee note/metadata rows)
+  let bestHeaderIdx = -1;
+  let bestScore = -1;
+
+  const scanLimit = Math.min(matrix.length, 30);
+  for (let r = 0; r < scanLimit; r++) {
+    const row = matrix[r] || [];
+    if (isMetadataOrEmptyRow(row)) continue;
+    const normalizedCells = row.map(normalizeHeaderText).filter(Boolean);
+    if (normalizedCells.length < 2) continue;
+
+    let score = 0;
+    for (const kw of expectedKeywords) {
+      if (normalizedCells.some((cell) => cell.includes(kw))) {
+        score += 3;
+      }
+    }
+    // Extra weight for having multiple populated header cells
+    score += Math.min(normalizedCells.length, 10) * 0.2;
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestHeaderIdx = r;
+    }
+  }
+
+  if (bestHeaderIdx === -1) {
+    bestHeaderIdx = matrix.findIndex((r) => !isMetadataOrEmptyRow(r || []));
+  }
+  if (bestHeaderIdx === -1) return null;
+
+  const rawHeaderRow = matrix[bestHeaderIdx] || [];
+  const headers = rawHeaderRow.map((h, idx) => {
+    const clean = String(h ?? '').replace(/[\r\n]+/g, ' ').trim();
+    return clean || `Kolom_${idx + 1}`;
+  });
+
+  const rawRows: Record<string, unknown>[] = [];
+  for (let r = bestHeaderIdx + 1; r < matrix.length; r++) {
+    const row = matrix[r] || [];
+    if (isMetadataOrEmptyRow(row)) continue;
+    const obj: Record<string, unknown> = {};
+    let hasValue = false;
+    for (let c = 0; c < headers.length; c++) {
+      const val = row[c];
+      if (val !== '' && val !== null && val !== undefined) hasValue = true;
+      obj[headers[c]] = val;
+    }
+    if (hasValue) rawRows.push(obj);
+  }
+
+  return { sheetName, headers, rawRows, matrix };
+}
+
 export async function readWorkbookTables(
   file: File,
   expectedKeywords: string[]
 ): Promise<{ tables: SheetTable[]; bestTable: SheetTable | null; error?: string }> {
   try {
-    const buffer = await file.arrayBuffer();
-    const workbook = XLSX.read(buffer, { type: 'array', cellDates: false });
     const tables: SheetTable[] = [];
+    const lowerName = file.name.toLowerCase();
+    const isCsv = lowerName.endsWith('.csv') || file.type === 'text/csv';
 
-    for (const sheetName of workbook.SheetNames) {
-      const sheet = workbook.Sheets[sheetName];
-      if (!sheet) continue;
-      const matrix = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
-        header: 1,
-        defval: '',
-        raw: true,
+    if (isCsv) {
+      const rawText = (await file.text()).replace(/^\uFEFF/, '');
+      const parsedCsv = Papa.parse<string[]>(rawText, {
+        skipEmptyLines: false,
       });
-      if (!matrix || matrix.length === 0) continue;
+      const matrix: unknown[][] = Array.isArray(parsedCsv.data) ? parsedCsv.data : [];
+      const csvTable = buildTableFromMatrix('CSV', matrix, expectedKeywords);
+      if (csvTable) tables.push(csvTable);
+    } else {
+      const buffer = await file.arrayBuffer();
+      const workbook = XLSX.read(buffer, { type: 'array', cellDates: false, raw: true });
 
-      // Scan top 30 rows to detect real header row (skipping Shopee note/metadata rows)
-      let bestHeaderIdx = -1;
-      let bestScore = -1;
-
-      const scanLimit = Math.min(matrix.length, 30);
-      for (let r = 0; r < scanLimit; r++) {
-        const row = matrix[r] || [];
-        if (isMetadataOrEmptyRow(row)) continue;
-        const normalizedCells = row.map(normalizeHeaderText).filter(Boolean);
-        if (normalizedCells.length < 2) continue;
-
-        let score = 0;
-        for (const kw of expectedKeywords) {
-          if (normalizedCells.some((cell) => cell.includes(kw))) {
-            score += 3;
-          }
-        }
-        // Extra weight for having multiple populated header cells
-        score += Math.min(normalizedCells.length, 10) * 0.2;
-
-        if (score > bestScore) {
-          bestScore = score;
-          bestHeaderIdx = r;
-        }
+      for (const sheetName of workbook.SheetNames) {
+        const sheet = workbook.Sheets[sheetName];
+        if (!sheet) continue;
+        const matrix = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
+          header: 1,
+          defval: '',
+          raw: true,
+        });
+        const tbl = buildTableFromMatrix(sheetName, matrix, expectedKeywords);
+        if (tbl) tables.push(tbl);
       }
-
-      if (bestHeaderIdx === -1) {
-        bestHeaderIdx = matrix.findIndex((r) => !isMetadataOrEmptyRow(r || []));
-      }
-      if (bestHeaderIdx === -1) continue;
-
-      const rawHeaderRow = matrix[bestHeaderIdx] || [];
-      const headers = rawHeaderRow.map((h, idx) => {
-        const clean = String(h ?? '').replace(/[\r\n]+/g, ' ').trim();
-        return clean || `Kolom_${idx + 1}`;
-      });
-
-      const rawRows: Record<string, unknown>[] = [];
-      for (let r = bestHeaderIdx + 1; r < matrix.length; r++) {
-        const row = matrix[r] || [];
-        if (isMetadataOrEmptyRow(row)) continue;
-        const obj: Record<string, unknown> = {};
-        let hasValue = false;
-        for (let c = 0; c < headers.length; c++) {
-          const val = row[c];
-          if (val !== '' && val !== null && val !== undefined) hasValue = true;
-          obj[headers[c]] = val;
-        }
-        if (hasValue) rawRows.push(obj);
-      }
-
-      tables.push({ sheetName, headers, rawRows, matrix });
     }
 
     if (tables.length === 0) {
@@ -403,21 +427,68 @@ export interface ParsedFileResult<T> {
   campaigns?: AdCampaignItem[];
 }
 
+export interface ParseProductOverviewOptions {
+  masterCogs?: MasterCogsItem[];
+  useReadyToShip?: boolean;
+}
+
+function findColumnIndex(
+  normHeaders: string[],
+  candidateKeywords: string[],
+  exactOnlyKeywords: string[] = [],
+  excludeIndices: number[] = []
+): number {
+  const isExcluded = (idx: number) => excludeIndices.includes(idx);
+
+  for (const kw of [...candidateKeywords, ...exactOnlyKeywords]) {
+    const idx = normHeaders.findIndex((h, i) => !isExcluded(i) && h === kw);
+    if (idx !== -1) return idx;
+  }
+  for (const kw of candidateKeywords) {
+    const idx = normHeaders.findIndex((h, i) => !isExcluded(i) && h.includes(kw));
+    if (idx !== -1) return idx;
+  }
+  return -1;
+}
+
+function findAllColumnIndices(normHeaders: string[], exactKeyword: string): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < normHeaders.length; i++) {
+    if (normHeaders[i] === exactKeyword) out.push(i);
+  }
+  return out;
+}
+
+function isDeletedPlaceholderProductName(name: string): boolean {
+  const lower = String(name || '').trim().toLowerCase();
+  if (!lower) return true;
+  return (
+    lower.startsWith('tidak dapat memperoleh informasi produk') ||
+    lower.startsWith('unable to retrieve product information') ||
+    lower === 'penghapusan'
+  );
+}
+
 /**
- * 1. Parser for parentskudetail.*.xlsx (per-SKU) AND productoverview*.xlsx (daily aggregate or per-SKU)
+ * 1. Parser for Shopee Seller Centre "Performa Produk" (.csv / .xlsx), parentskudetail.*.xlsx, AND productoverview*.xlsx
  */
 export async function parseProductOverviewFile(
-  file: File
+  file: File,
+  options?: ParseProductOverviewOptions
 ): Promise<ParsedFileResult<Omit<ProductMonthlySale, 'hppUnit' | 'totalHpp' | 'netMarginEstimate' | 'marginPercent' | 'matchedStatus'>[]>> {
   const keywords = [
+    'kode produk',
+    'produk',
     'nama produk',
     'product name',
     'kode variasi',
+    'nama variasi',
     'sku',
     'parent sku',
     'sku induk',
     'tanggal',
     'pengunjung produk',
+    'jumlah produk dilihat',
     'halaman produk dilihat',
     'produk terjual',
     'produk pesanan siap dikirim',
@@ -428,7 +499,7 @@ export async function parseProductOverviewFile(
     'omzet',
     'total penjualan',
   ];
-  const { bestTable, error } = await readWorkbookTables(file, keywords);
+  const { tables, bestTable, error } = await readWorkbookTables(file, keywords);
   if (!bestTable || error) {
     return {
       data: null,
@@ -437,66 +508,149 @@ export async function parseProductOverviewFile(
     };
   }
 
-  const headers = bestTable.headers;
-  const colSku = findColumnKey(
-    headers,
-    ['sku variasi', 'variant sku', 'et_title_variation_sku', 'kode variasi'],
-    ['sku', 'kode barang']
-  );
-  const colParentSku = findColumnKey(headers, ['sku induk', 'parent sku', 'et_title_parent_sku', 'kode induk']);
-  const colProductCode = findColumnKey(headers, ['kode produk', 'id produk', 'product id']);
-  const colName =
-    findColumnKey(
-      headers,
-      ['nama produk', 'product name', 'nama barang', 'et_title_product_name'],
+  // Locate the best Block 1 header row across sheets using raw 2D matrix
+  // Prefer a header row having `Kode Produk` + `Produk` + `Kode Variasi` / `Nama Variasi`
+  let selectedTable: SheetTable = bestTable;
+  let blockStartRowIdx = -1;
+  let bestHeaderScore = -1;
+
+  for (const tbl of tables) {
+    const scanLimit = Math.min(tbl.matrix.length, 60);
+    for (let r = 0; r < scanLimit; r++) {
+      const row = tbl.matrix[r] || [];
+      if (isMetadataOrEmptyRow(row)) continue;
+      const norm = row.map(normalizeHeaderText);
+      const hasKodeProduk = norm.includes('kode produk') || norm.includes('id produk');
+      const hasProduk = norm.includes('produk') || norm.includes('nama produk') || norm.includes('product name');
+      const hasTanggal = norm.includes('tanggal') || norm.includes('date');
+      const hasLegacySku = norm.includes('kode variasi') || norm.includes('sku') || norm.includes('sku induk');
+
+      if (!hasProduk && !hasTanggal && !hasLegacySku) continue;
+
+      let score = 0;
+      if (hasKodeProduk && hasProduk) score += 20;
+      else if (hasProduk) score += 8;
+      if (norm.includes('kode variasi')) score += 6;
+      if (norm.includes('nama variasi')) score += 5;
+      if (norm.includes('status produk saat ini')) score += 4;
+      if (norm.some((h) => h.includes('total penjualan') || h.includes('penjualan pesanan'))) score += 4;
+      if (norm.includes('tanggal dibuat') || norm.includes('hari dibuat')) score -= 12;
+      if (hasTanggal && !hasProduk && !hasKodeProduk) score += 10;
+      score += Math.min(norm.filter(Boolean).length, 15) * 0.1;
+
+      if (score > bestHeaderScore) {
+        bestHeaderScore = score;
+        selectedTable = tbl;
+        blockStartRowIdx = r;
+      }
+    }
+  }
+
+  if (blockStartRowIdx === -1) {
+    blockStartRowIdx = selectedTable.matrix.findIndex((r) => !isMetadataOrEmptyRow(r || []));
+  }
+  if (blockStartRowIdx === -1) {
+    return {
+      data: null,
+      warnings: [`Header tabel tidak ditemukan di "${file.name}".`],
+      missingColumns: ['Nama Produk / SKU', 'Unit Terjual', 'Total Penjualan (GMV)'],
+    };
+  }
+
+  const matrix = selectedTable.matrix;
+  const headerRow = matrix[blockStartRowIdx] || [];
+  const normHeaders = headerRow.map(normalizeHeaderText);
+
+  const colProductCodeIdx = findColumnIndex(normHeaders, ['kode produk', 'id produk', 'product id']);
+  const colNameIdx =
+    findColumnIndex(
+      normHeaders,
+      ['nama produk', 'product name', 'nama barang', 'et title product name'],
       ['produk', 'product']
-    ) || findColumnKey(headers, ['nama variasi', 'variation name']);
-  const colVariantRaw = findColumnKey(
-    headers,
-    ['nama variasi', 'variation name', 'varian', 'variant'],
-    ['variasi']
+    );
+  const colProductStatusIdx = findColumnIndex(normHeaders, ['status produk saat ini', 'status produk']);
+  const colVariantNameIdx = findColumnIndex(
+    normHeaders,
+    ['nama variasi', 'variation name'],
+    ['variasi', 'variant']
   );
-  const colVariantName = colVariantRaw && colVariantRaw !== colName ? colVariantRaw : null;
-  const colDate = findColumnKey(headers, ['tanggal', 'date', 'waktu'], ['tgl']);
+  const colVariantStatusIdx = findColumnIndex(normHeaders, ['status variasi saat ini', 'status variasi']);
+  const colParentSkuIdx = findColumnIndex(normHeaders, ['sku induk', 'parent sku', 'et title parent sku', 'kode induk']);
+  const colDateIdx = findColumnIndex(normHeaders, ['tanggal', 'date', 'waktu'], ['tgl']);
 
-  // Shopee "productoverview" export has a Tanggal column with aggregate daily metrics and NO product/SKU column
-  const isDailyOverview = Boolean(colDate && !colName && !colSku && !colParentSku);
+  // Duplicate column names (`Kode Variasi` appears twice in Block 1 of Shopee Performa Produk!)
+  const kodeVariasiIndices = findAllColumnIndices(normHeaders, 'kode variasi');
+  let colVariationIdIdx = -1;
+  let colVariationSkuIdx = -1;
+  let colLegacySkuIdx = -1;
 
-  if (isDailyOverview && colDate) {
-    const colVisitors = findColumnKey(headers, [
+  if (kodeVariasiIndices.length >= 2) {
+    colVariationIdIdx = kodeVariasiIndices[0];
+    colVariationSkuIdx = kodeVariasiIndices[1];
+  } else if (kodeVariasiIndices.length === 1) {
+    if (colProductCodeIdx !== -1 || colVariantNameIdx !== -1) {
+      colVariationIdIdx = kodeVariasiIndices[0];
+      colVariationSkuIdx = findColumnIndex(
+        normHeaders,
+        ['sku variasi', 'variant sku', 'et title variation sku'],
+        ['sku'],
+        [colVariationIdIdx]
+      );
+    } else {
+      colLegacySkuIdx = kodeVariasiIndices[0];
+    }
+  } else {
+    colVariationSkuIdx = findColumnIndex(
+      normHeaders,
+      ['sku variasi', 'variant sku', 'et title variation sku'],
+      ['sku', 'kode barang']
+    );
+    colLegacySkuIdx = colVariationSkuIdx;
+  }
+
+  // Shopee "productoverview" daily summary export has a Tanggal column and NO product/SKU column
+  const isDailyOverview = Boolean(
+    colDateIdx !== -1 &&
+      colNameIdx === -1 &&
+      colProductCodeIdx === -1 &&
+      colLegacySkuIdx === -1 &&
+      colParentSkuIdx === -1
+  );
+
+  if (isDailyOverview && colDateIdx !== -1) {
+    const colVisitorsIdx = findColumnIndex(normHeaders, [
       'pengunjung produk kunjungan',
       'pengunjung produk',
       'total pengunjung',
       'pengunjung',
       'visitors',
     ]);
-    const colPageViews = findColumnKey(headers, [
+    const colPageViewsIdx = findColumnIndex(normHeaders, [
       'halaman produk dilihat',
+      'jumlah produk dilihat',
       'halaman dilihat',
       'produk dilihat',
       'page views',
     ]);
-    const colClicks = findColumnKey(headers, ['klik pencarian', 'jumlah klik', 'clicks'], ['klik']);
-    const colCartAdds = findColumnKey(headers, [
+    const colClicksIdx = findColumnIndex(normHeaders, ['produk diklik', 'klik pencarian', 'jumlah klik', 'clicks'], ['klik']);
+    const colCartAddsIdx = findColumnIndex(normHeaders, [
       'dimasukkan ke keranjang produk',
       'dimasukkan ke keranjang',
       'produk ditambahkan ke keranjang',
       'cart adds',
     ]);
-    const colOrders = findColumnKey(headers, [
-      'total pesanan siap dikirim',
-      'total pesanan dibuat',
-      'total pesanan',
-      'pesanan siap dikirim',
-      'total orders',
-    ]);
-    const colBuyers = findColumnKey(headers, [
+    const colOrdersIdx = findColumnIndex(
+      normHeaders,
+      ['total pesanan siap dikirim', 'total pesanan dibuat', 'total pesanan', 'total orders'],
+      ['pesanan siap dikirim', 'pesanan dibuat']
+    );
+    const colBuyersIdx = findColumnIndex(normHeaders, [
       'total pembeli pesanan siap dikirim',
       'total pembeli pesanan dibuat',
       'total pembeli',
       'pembeli',
     ]);
-    const colDailyUnits = findColumnKey(headers, [
+    const colDailyUnitsIdx = findColumnIndex(normHeaders, [
       'produk pesanan siap dikirim',
       'produk terjual pesanan siap dikirim',
       'produk pesanan dibuat',
@@ -509,7 +663,7 @@ export async function parseProductOverviewFile(
       'units sold',
       'terjual',
     ]);
-    const colDailyGmv = findColumnKey(headers, [
+    const colDailyGmvIdx = findColumnIndex(normHeaders, [
       'penjualan pesanan siap dikirim idr',
       'total penjualan pesanan dibuat idr',
       'penjualan pesanan dibuat idr',
@@ -521,7 +675,7 @@ export async function parseProductOverviewFile(
       'gmv',
       'penjualan',
     ]);
-    const colDailyConv = findColumnKey(headers, [
+    const colDailyConvIdx = findColumnIndex(normHeaders, [
       'tingkat konversi pesanan siap dikirim',
       'tingkat konversi pesanan yang dibuat',
       'tingkat konversi pesanan dibuat',
@@ -542,22 +696,22 @@ export async function parseProductOverviewFile(
     let convSum = 0;
     let convCount = 0;
 
-    for (const row of bestTable.rawRows) {
-      if (isSummaryTotalRow(Object.values(row))) continue;
-      const isoDate = parseShopeeDate(row[colDate]);
+    for (let r = blockStartRowIdx + 1; r < matrix.length; r++) {
+      const row = matrix[r] || [];
+      if (isMetadataOrEmptyRow(row) || isSummaryTotalRow(row)) continue;
+      const isoDate = parseShopeeDate(row[colDateIdx]);
       if (!isoDate) continue;
 
-      const dayVisitors = colVisitors ? Math.max(0, Math.round(parseIndoNumber(row[colVisitors]))) : 0;
-      const dayViews = colPageViews ? Math.max(0, Math.round(parseIndoNumber(row[colPageViews]))) : 0;
-      const dayClicks = colClicks ? Math.max(0, Math.round(parseIndoNumber(row[colClicks]))) : 0;
-      const dayCartAdds = colCartAdds ? Math.max(0, Math.round(parseIndoNumber(row[colCartAdds]))) : 0;
-      const dayBuyers = colBuyers ? Math.max(0, Math.round(parseIndoNumber(row[colBuyers]))) : 0;
-      const dayOrders = colOrders
-        ? Math.max(0, Math.round(parseIndoNumber(row[colOrders])))
-        : dayBuyers;
-      const dayUnits = colDailyUnits ? Math.max(0, Math.round(parseIndoNumber(row[colDailyUnits]))) : 0;
-      const daySales = colDailyGmv ? Math.max(0, Math.round(parseIndoNumber(row[colDailyGmv]))) : 0;
-      let dayConv = colDailyConv ? parseIndoPercent(row[colDailyConv]) : 0;
+      const dayVisitors = colVisitorsIdx !== -1 ? Math.max(0, Math.round(parseIndoNumber(row[colVisitorsIdx]))) : 0;
+      const dayViews = colPageViewsIdx !== -1 ? Math.max(0, Math.round(parseIndoNumber(row[colPageViewsIdx]))) : 0;
+      const dayClicks = colClicksIdx !== -1 ? Math.max(0, Math.round(parseIndoNumber(row[colClicksIdx]))) : 0;
+      const dayCartAdds = colCartAddsIdx !== -1 ? Math.max(0, Math.round(parseIndoNumber(row[colCartAddsIdx]))) : 0;
+      const dayBuyers = colBuyersIdx !== -1 ? Math.max(0, Math.round(parseIndoNumber(row[colBuyersIdx]))) : 0;
+      const dayOrders =
+        colOrdersIdx !== -1 ? Math.max(0, Math.round(parseIndoNumber(row[colOrdersIdx]))) : dayBuyers;
+      const dayUnits = colDailyUnitsIdx !== -1 ? Math.max(0, Math.round(parseIndoNumber(row[colDailyUnitsIdx]))) : 0;
+      const daySales = colDailyGmvIdx !== -1 ? Math.max(0, Math.round(parseIndoNumber(row[colDailyGmvIdx]))) : 0;
+      let dayConv = colDailyConvIdx !== -1 ? parseIndoPercent(row[colDailyConvIdx]) : 0;
       if (!dayConv && dayVisitors > 0 && dayOrders > 0) {
         dayConv = Number(((dayOrders / dayVisitors) * 100).toFixed(2));
       }
@@ -604,7 +758,7 @@ export async function parseProductOverviewFile(
       data: [],
       warnings,
       missingColumns: [],
-      detectedSheet: bestTable.sheetName,
+      detectedSheet: selectedTable.sheetName,
       rowCount: daily.length,
       reportKind: 'daily_overview',
       dailyOverview: {
@@ -628,65 +782,132 @@ export async function parseProductOverviewFile(
     };
   }
 
-  const colCategory = findColumnKey(headers, ['kategori', 'category']);
-  const colUnits = findColumnKey(headers, [
-    'produk terjual pesanan siap dikirim',
-    'produk terjual pesanan dibuat',
-    'produk pesanan siap dikirim',
-    'produk pesanan dibuat',
-    'produk siap dikirim',
-    'produk dipesan',
-    'unit terjual',
-    'produk terjual',
-    'jumlah terjual',
-    'units sold',
-    'terjual',
-    'qty',
-  ]);
-  const colGmv = findColumnKey(headers, [
-    'penjualan pesanan siap dikirim idr',
+  // Exact column index resolution for Performa Produk / parentskudetail
+  const colCategoryIdx = findColumnIndex(normHeaders, ['kategori', 'category']);
+
+  // GMV: default Pesanan Dibuat, plus Siap Dikirim
+  const colGmvCreatedIdx = findColumnIndex(normHeaders, [
     'total penjualan pesanan dibuat idr',
     'penjualan pesanan dibuat idr',
     'total penjualan idr',
     'total penjualan',
-    'penjualan idr',
     'omzet penjualan',
     'omzet',
     'gmv',
-    'penjualan',
   ]);
-  const colViews = findColumnKey(headers, [
+  const colGmvReadyIdx = findColumnIndex(normHeaders, [
+    'penjualan pesanan siap dikirim idr',
+    'total penjualan pesanan siap dikirim idr',
+    'penjualan siap dikirim idr',
+  ]);
+  const colGmvFallbackIdx = findColumnIndex(normHeaders, ['penjualan idr', 'penjualan']);
+
+  // Units: default Produk (Pesanan Dibuat), plus Produk (Pesanan Siap Dikirim)
+  const colUnitsCreatedIdx = findColumnIndex(
+    normHeaders,
+    [
+      'produk pesanan dibuat',
+      'produk terjual pesanan dibuat',
+      'produk dipesan',
+      'unit terjual',
+      'produk terjual',
+      'jumlah terjual',
+      'units sold',
+      'terjual',
+      'qty',
+    ]
+  );
+  const colUnitsReadyIdx = findColumnIndex(normHeaders, [
+    'produk pesanan siap dikirim',
+    'produk terjual pesanan siap dikirim',
+    'produk siap dikirim',
+  ]);
+
+  // Orders & Buyers
+  const colOrdersCreatedIdx = findColumnIndex(
+    normHeaders,
+    [],
+    ['pesanan dibuat', 'total pesanan dibuat', 'total pesanan', 'total orders']
+  );
+  const colOrdersReadyIdx = findColumnIndex(
+    normHeaders,
+    [],
+    ['pesanan siap dikirim', 'total pesanan siap dikirim']
+  );
+  const colBuyersCreatedIdx = findColumnIndex(normHeaders, [
+    'total pembeli pesanan dibuat',
+    'total pembeli',
+    'pembeli',
+  ]);
+
+  // Traffic & Funnel
+  const colViewsIdx = findColumnIndex(normHeaders, [
+    'jumlah produk dilihat',
     'halaman produk dilihat',
     'pengunjung produk kunjungan',
     'pengunjung produk',
     'halaman dilihat',
     'produk dilihat',
   ]);
-  const colClicks = findColumnKey(headers, ['klik pencarian', 'jumlah klik', 'clicks'], ['klik']);
-  const colCartAdds = findColumnKey(headers, [
-    'dimasukkan ke keranjang produk',
-    'dimasukkan ke keranjang',
-    'cart adds',
-  ]);
-  const colConv = findColumnKey(headers, [
-    'tingkat konversi pesanan siap dikirim',
+  const colUniqueViewsIdx = findColumnIndex(normHeaders, ['produk unik dilihat']);
+  const colClicksIdx = findColumnIndex(
+    normHeaders,
+    ['produk diklik', 'jumlah klik', 'clicks'],
+    ['klik']
+  );
+  const colClickRateIdx = findColumnIndex(normHeaders, ['persentase klik', 'ctr']);
+  const colConvCreatedIdx = findColumnIndex(normHeaders, [
+    'tingkat konversi pesanan pesanan dibuat',
     'tingkat konversi pesanan yang dibuat',
     'tingkat konversi pesanan dibuat',
     'tingkat konversi',
     'conversion rate',
   ]);
+  const colConvReadyIdx = findColumnIndex(normHeaders, [
+    'tingkat konversi pesanan pesanan siap dikirim',
+    'tingkat konversi pesanan siap dikirim',
+  ]);
+  const colCartVisitorsIdx = findColumnIndex(normHeaders, [
+    'pengunjung produk menambahkan produk ke keranjang',
+  ]);
+  const colCartAddsIdx = findColumnIndex(normHeaders, [
+    'dimasukkan ke keranjang produk',
+    'dimasukkan ke keranjang',
+    'cart adds',
+  ]);
+  const colCartConvPctIdx = findColumnIndex(normHeaders, [
+    'tingkat konversi produk dimasukkan ke keranjang',
+  ]);
+  const colRepeatRateIdx = findColumnIndex(normHeaders, [
+    'tingkat pesanan berulang pesanan dibuat',
+    'tingkat pembelian berulang',
+    'pembelian ulang pesanan siap dikirim',
+    'repeat purchase rate',
+  ]);
+  const colBounceVisitorsIdx = findColumnIndex(normHeaders, [
+    'pengunjung melihat tanpa membeli',
+  ]);
+  const colBounceRateIdx = findColumnIndex(normHeaders, [
+    'tingkat pengunjung melihat tanpa membeli',
+  ]);
+  const colSearchClicksIdx = findColumnIndex(normHeaders, ['klik pencarian']);
+  const colLikesIdx = findColumnIndex(normHeaders, [], ['suka', 'likes']);
 
+  const hasUnitsCol = colUnitsCreatedIdx !== -1 || colUnitsReadyIdx !== -1;
+  const hasGmvCol = colGmvCreatedIdx !== -1 || colGmvReadyIdx !== -1 || colGmvFallbackIdx !== -1;
   const missingColumns: string[] = [];
-  if (!colName && !colSku) missingColumns.push('Nama Produk / SKU');
-  if (!colUnits) missingColumns.push('Unit Terjual');
-  if (!colGmv) missingColumns.push('Penjualan (GMV)');
+  if (colNameIdx === -1 && colProductCodeIdx === -1 && colLegacySkuIdx === -1) {
+    missingColumns.push('Nama Produk / SKU');
+  }
+  if (!hasUnitsCol) missingColumns.push('Unit Terjual');
+  if (!hasGmvCol) missingColumns.push('Penjualan (GMV)');
 
-  if (missingColumns.length > 0 && bestTable.rawRows.length === 0) {
+  if (missingColumns.length > 0 && matrix.length <= blockStartRowIdx + 1) {
     return {
       data: null,
       warnings: [`Kolom wajib tidak ditemukan di "${file.name}": ${missingColumns.join(', ')}`],
       missingColumns,
-      detectedSheet: bestTable.sheetName,
+      detectedSheet: selectedTable.sheetName,
       reportKind: 'sku',
     };
   }
@@ -709,23 +930,6 @@ export async function parseProductOverviewFile(
     return s;
   };
 
-  interface RawCandidateRow {
-    rawName: string;
-    rawVariant: string;
-    rawSku: string;
-    rawParent: string;
-    rawProdCode: string;
-    rawCategory: string;
-    units: number;
-    gmv: number;
-    views?: number;
-    clicks?: number;
-    cartAdds?: number;
-    conversionRate?: number;
-    groupKey: string;
-    isChildVariant: boolean;
-  }
-
   const shortTextHash = (text: string): string => {
     let h = 2166136261;
     const s = text.toLowerCase().trim();
@@ -736,50 +940,177 @@ export async function parseProductOverviewFile(
     return (h >>> 0).toString(36).toUpperCase().slice(0, 4).padStart(4, '0');
   };
 
+  interface RawCandidateRow {
+    rawName: string;
+    rawProdStatus: string;
+    rawVarId: string;
+    rawVarName: string;
+    rawVarStatus: string;
+    rawVarSku: string;
+    rawParentSku: string;
+    rawProdCode: string;
+    rawCategory: string;
+    unitsCreated: number;
+    unitsReady: number;
+    gmvCreated: number;
+    gmvReady: number;
+    ordersCreated?: number;
+    ordersReady?: number;
+    buyers?: number;
+    views?: number;
+    uniqueViews?: number;
+    clicks?: number;
+    clickRate?: number;
+    conversionRate?: number;
+    cartAdds?: number;
+    cartVisitors?: number;
+    cartConversionPct?: number;
+    repeatRate?: number;
+    bounceVisitors?: number;
+    bounceRate?: number;
+    searchClicks?: number;
+    likes?: number;
+    isChildVariant: boolean;
+  }
+
   interface ProductGroup {
     groupKey: string;
     parentRow: RawCandidateRow | null;
     childRows: RawCandidateRow[];
   }
 
+  // Does this export follow Shopee's Performa Produk (Kode Produk + Kode Variasi / Nama Variasi) schema?
+  const isVariationSchema =
+    colProductCodeIdx !== -1 && (colVariationIdIdx !== -1 || colVariantNameIdx !== -1);
+  const isFlatKodeProdukSchema = colProductCodeIdx !== -1 && !isVariationSchema;
+
   const groupMap = new Map<string, ProductGroup>();
+  const useReady = Boolean(options?.useReadyToShip);
 
-  for (const row of bestTable.rawRows) {
-    const values = Object.values(row);
-    if (isSummaryTotalRow(values)) continue;
+  const isSubsequentSectionHeader = (row: unknown[]): boolean => {
+    const norm = row.map(normalizeHeaderText).filter(Boolean);
+    if (norm.length < 2) return false;
+    const hasKodeProduk = norm.includes('kode produk') || norm.includes('id produk');
+    const hasProduk = norm.includes('produk') || norm.includes('nama produk') || norm.includes('product name');
+    if (hasKodeProduk && hasProduk) return true;
+    if (norm.includes('tanggal dibuat') && norm.includes('hari dibuat')) return true;
+    return false;
+  };
 
-    const rawName = cleanPlaceholder(colName ? row[colName] : '');
-    const rawVariant = cleanPlaceholder(colVariantName ? row[colVariantName] : '');
-    const rawSku = cleanPlaceholder(colSku ? row[colSku] : '');
-    const rawParent = cleanPlaceholder(colParentSku ? row[colParentSku] : '');
-    const rawProdCode = cleanPlaceholder(colProductCode ? row[colProductCode] : '');
-    const rawCategory = cleanPlaceholder(colCategory ? row[colCategory] : '');
-    const units = colUnits ? parseIndoNumber(row[colUnits]) : 0;
-    const gmv = colGmv ? parseIndoNumber(row[colGmv]) : 0;
+  for (let r = blockStartRowIdx + 1; r < matrix.length; r++) {
+    const row = matrix[r] || [];
+    if (isMetadataOrEmptyRow(row)) continue;
 
-    if (!rawName && !rawVariant && !rawSku && !rawParent && !rawProdCode) continue;
-    if (units === 0 && gmv === 0) continue;
+    // Rule 1: STOP cleanly when a subsequent header row appears (e.g. Tanggal Dibuat or duplicate summary blocks)
+    if (isSubsequentSectionHeader(row)) {
+      break;
+    }
 
-    // Group by unique product identity (Kode Produk or full product name), never merging different products
-    const groupKey = (rawProdCode || rawName || rawParent || rawSku).toLowerCase();
-    const isChildVariant =
-      Boolean(rawVariant) ||
-      Boolean(rawSku && rawSku !== rawParent && rawSku !== rawProdCode);
+    if (isSummaryTotalRow(row)) continue;
+
+    const rawProdCode = colProductCodeIdx !== -1 ? cleanPlaceholder(row[colProductCodeIdx]) : '';
+    const rawName = colNameIdx !== -1 ? cleanPlaceholder(row[colNameIdx]) : '';
+    const rawProdStatus = colProductStatusIdx !== -1 ? cleanPlaceholder(row[colProductStatusIdx]) : '';
+    const rawVarId = colVariationIdIdx !== -1 ? cleanPlaceholder(row[colVariationIdIdx]) : '';
+    const rawVarName = colVariantNameIdx !== -1 ? cleanPlaceholder(row[colVariantNameIdx]) : '';
+    const rawVarStatus = colVariantStatusIdx !== -1 ? cleanPlaceholder(row[colVariantStatusIdx]) : '';
+    const rawVarSku =
+      colVariationSkuIdx !== -1
+        ? cleanPlaceholder(row[colVariationSkuIdx])
+        : colLegacySkuIdx !== -1
+          ? cleanPlaceholder(row[colLegacySkuIdx])
+          : '';
+    const rawParentSku = colParentSkuIdx !== -1 ? cleanPlaceholder(row[colParentSkuIdx]) : '';
+    const rawCategory = colCategoryIdx !== -1 ? cleanPlaceholder(row[colCategoryIdx]) : '';
+
+    if (!rawProdCode && !rawName && !rawVarId && !rawVarName && !rawVarSku && !rawParentSku) {
+      continue;
+    }
+
+    const unitsCreatedRaw = colUnitsCreatedIdx !== -1 ? parseIndoNumber(row[colUnitsCreatedIdx]) : undefined;
+    const unitsReadyRaw = colUnitsReadyIdx !== -1 ? parseIndoNumber(row[colUnitsReadyIdx]) : undefined;
+    const unitsCreated = Math.max(0, Math.round(unitsCreatedRaw ?? unitsReadyRaw ?? 0));
+    const unitsReady = Math.max(0, Math.round(unitsReadyRaw ?? unitsCreated));
+
+    const gmvCreatedRaw =
+      colGmvCreatedIdx !== -1
+        ? parseIndoNumber(row[colGmvCreatedIdx])
+        : colGmvFallbackIdx !== -1
+          ? parseIndoNumber(row[colGmvFallbackIdx])
+          : undefined;
+    const gmvReadyRaw = colGmvReadyIdx !== -1 ? parseIndoNumber(row[colGmvReadyIdx]) : undefined;
+    const gmvCreated = Math.max(0, Math.round(gmvCreatedRaw ?? gmvReadyRaw ?? 0));
+    const gmvReady = Math.max(0, Math.round(gmvReadyRaw ?? gmvCreated));
+
+    const views = colViewsIdx !== -1 ? Math.max(0, Math.round(parseIndoNumber(row[colViewsIdx]))) : undefined;
+    const uniqueViews = colUniqueViewsIdx !== -1 ? Math.max(0, Math.round(parseIndoNumber(row[colUniqueViewsIdx]))) : undefined;
+    const clicks = colClicksIdx !== -1 ? Math.max(0, Math.round(parseIndoNumber(row[colClicksIdx]))) : undefined;
+    const clickRate = colClickRateIdx !== -1 ? parseIndoPercent(row[colClickRateIdx]) : undefined;
+
+    const convCreated = colConvCreatedIdx !== -1 ? parseIndoPercent(row[colConvCreatedIdx]) : undefined;
+    const convReady = colConvReadyIdx !== -1 ? parseIndoPercent(row[colConvReadyIdx]) : undefined;
+    const conversionRate = useReady ? (convReady ?? convCreated) : (convCreated ?? convReady);
+
+    const ordersCreated = colOrdersCreatedIdx !== -1 ? Math.max(0, Math.round(parseIndoNumber(row[colOrdersCreatedIdx]))) : undefined;
+    const ordersReady = colOrdersReadyIdx !== -1 ? Math.max(0, Math.round(parseIndoNumber(row[colOrdersReadyIdx]))) : undefined;
+    const buyers = colBuyersCreatedIdx !== -1 ? Math.max(0, Math.round(parseIndoNumber(row[colBuyersCreatedIdx]))) : undefined;
+    const cartVisitors = colCartVisitorsIdx !== -1 ? Math.max(0, Math.round(parseIndoNumber(row[colCartVisitorsIdx]))) : undefined;
+    const cartAdds = colCartAddsIdx !== -1 ? Math.max(0, Math.round(parseIndoNumber(row[colCartAddsIdx]))) : undefined;
+    const cartConversionPct = colCartConvPctIdx !== -1 ? parseIndoPercent(row[colCartConvPctIdx]) : undefined;
+    const repeatRate = colRepeatRateIdx !== -1 ? parseIndoPercent(row[colRepeatRateIdx]) : undefined;
+    const bounceVisitors = colBounceVisitorsIdx !== -1 ? Math.max(0, Math.round(parseIndoNumber(row[colBounceVisitorsIdx]))) : undefined;
+    const bounceRate = colBounceRateIdx !== -1 ? parseIndoPercent(row[colBounceRateIdx]) : undefined;
+    const searchClicks = colSearchClicksIdx !== -1 ? Math.max(0, Math.round(parseIndoNumber(row[colSearchClicksIdx]))) : undefined;
+    const likes = colLikesIdx !== -1 ? Math.max(0, Math.round(parseIndoNumber(row[colLikesIdx]))) : undefined;
+
+    let groupKey = '';
+    let isChildVariant = false;
+
+    if (isVariationSchema) {
+      // Shopee Performa Produk: Parent when both Kode Variasi (col 1) & Nama Variasi are '-' / empty
+      groupKey = (rawProdCode || rawName).toLowerCase();
+      isChildVariant = Boolean(rawVarId) || Boolean(rawVarName);
+    } else if (isFlatKodeProdukSchema) {
+      groupKey = (rawProdCode || rawName || rawParentSku || rawVarSku).toLowerCase();
+      isChildVariant = false;
+    } else {
+      // Legacy parentskudetail without Kode Produk / Nama Variasi
+      groupKey = (rawVarSku || rawName || rawParentSku).toLowerCase();
+      isChildVariant = false;
+    }
+
+    if (!groupKey) continue;
 
     const candidate: RawCandidateRow = {
       rawName,
-      rawVariant,
-      rawSku,
-      rawParent,
+      rawProdStatus,
+      rawVarId,
+      rawVarName,
+      rawVarStatus,
+      rawVarSku,
+      rawParentSku,
       rawProdCode,
       rawCategory,
-      units,
-      gmv,
-      views: colViews ? Math.max(0, Math.round(parseIndoNumber(row[colViews]))) : undefined,
-      clicks: colClicks ? Math.max(0, Math.round(parseIndoNumber(row[colClicks]))) : undefined,
-      cartAdds: colCartAdds ? Math.max(0, Math.round(parseIndoNumber(row[colCartAdds]))) : undefined,
-      conversionRate: colConv ? parseIndoPercent(row[colConv]) : undefined,
-      groupKey,
+      unitsCreated,
+      unitsReady,
+      gmvCreated,
+      gmvReady,
+      ordersCreated,
+      ordersReady,
+      buyers,
+      views,
+      uniqueViews,
+      clicks,
+      clickRate,
+      conversionRate,
+      cartAdds,
+      cartVisitors,
+      cartConversionPct,
+      repeatRate,
+      bounceVisitors,
+      bounceRate,
+      searchClicks,
+      likes,
       isChildVariant,
     };
 
@@ -789,10 +1120,28 @@ export async function parseProductOverviewFile(
       groupMap.set(groupKey, group);
     }
 
-    if (!isChildVariant && !group.parentRow) {
-      group.parentRow = candidate;
+    if (!isChildVariant) {
+      // Deduplicate: only keep first Parent row per Kode Produk
+      if (!group.parentRow) {
+        group.parentRow = candidate;
+      }
     } else {
       group.childRows.push(candidate);
+    }
+  }
+
+  // Build lookup map from Master HPP for deleted product name recovery
+  const masterByCode = new Map<string, MasterCogsItem>();
+  if (options?.masterCogs && options.masterCogs.length > 0) {
+    for (const m of options.masterCogs) {
+      const mSku = (m.sku || '').trim();
+      const mParent = (m.parentSku || '').trim();
+      if (mSku && !isDeletedPlaceholderProductName(m.productName)) {
+        masterByCode.set(mSku.toUpperCase(), m);
+      }
+      if (mParent && !isDeletedPlaceholderProductName(m.productName) && !masterByCode.has(mParent.toUpperCase())) {
+        masterByCode.set(mParent.toUpperCase(), m);
+      }
     }
   }
 
@@ -801,94 +1150,136 @@ export async function parseProductOverviewFile(
   let rowIndex = 0;
 
   for (const group of groupMap.values()) {
-    const refRow = group.parentRow || group.childRows[0];
+    const parent = group.parentRow;
+    const refRow = parent || group.childRows[0];
     if (!refRow) continue;
 
-    rowIndex += 1;
+    // Rule 1: Use ONLY Parent row for totals (never sum Parent + Variation rows).
+    // Fallback to child aggregation only if a product appeared without a Parent row.
+    const unitsSold = parent
+      ? useReady
+        ? parent.unitsReady
+        : parent.unitsCreated
+      : group.childRows.reduce((s, c) => s + (useReady ? c.unitsReady : c.unitsCreated), 0);
+    const readyToShipUnits = parent
+      ? parent.unitsReady
+      : group.childRows.reduce((s, c) => s + c.unitsReady, 0);
 
-    // Merge all variations into 1 product row per product
-    const hasChildren = group.childRows.length > 0;
-    const childUnits = group.childRows.reduce((s, r) => s + r.units, 0);
-    const childGmv = group.childRows.reduce((s, r) => s + r.gmv, 0);
+    const gmv = parent
+      ? useReady
+        ? parent.gmvReady
+        : parent.gmvCreated
+      : group.childRows.reduce((s, c) => s + (useReady ? c.gmvReady : c.gmvCreated), 0);
+    const readyToShipGmv = parent
+      ? parent.gmvReady
+      : group.childRows.reduce((s, c) => s + c.gmvReady, 0);
 
-    let totalUnits = 0;
-    let totalGmv = 0;
-    if (group.parentRow && hasChildren) {
-      totalUnits = group.parentRow.units >= childUnits ? group.parentRow.units : childUnits;
-      totalGmv = group.parentRow.gmv >= childGmv ? group.parentRow.gmv : childGmv;
-    } else if (group.parentRow) {
-      totalUnits = group.parentRow.units;
-      totalGmv = group.parentRow.gmv;
-    } else {
-      totalUnits = childUnits;
-      totalGmv = childGmv;
-    }
+    const views = parent
+      ? parent.views
+      : group.childRows.some((c) => c.views !== undefined)
+        ? group.childRows.reduce((s, c) => s + (c.views || 0), 0)
+        : undefined;
+    const uniqueViews = parent ? parent.uniqueViews : undefined;
+    const clicks = parent
+      ? parent.clicks
+      : group.childRows.some((c) => c.clicks !== undefined)
+        ? group.childRows.reduce((s, c) => s + (c.clicks || 0), 0)
+        : undefined;
+    const cartAdds = parent
+      ? parent.cartAdds
+      : group.childRows.some((c) => c.cartAdds !== undefined)
+        ? group.childRows.reduce((s, c) => s + (c.cartAdds || 0), 0)
+        : undefined;
+    const cartVisitors = parent
+      ? parent.cartVisitors
+      : group.childRows.some((c) => c.cartVisitors !== undefined)
+        ? group.childRows.reduce((s, c) => s + (c.cartVisitors || 0), 0)
+        : undefined;
 
-    const roundedUnits = Math.max(0, Math.round(totalUnits));
-    const roundedGmv = Math.max(0, Math.round(totalGmv));
-    const avgSellingPrice = roundedUnits > 0 ? Math.round(roundedGmv / roundedUnits) : undefined;
+    const orders = parent
+      ? useReady
+        ? parent.ordersReady ?? parent.ordersCreated
+        : parent.ordersCreated
+      : undefined;
+    const readyToShipOrders = parent ? parent.ordersReady : undefined;
+    const buyers = parent
+      ? parent.buyers
+      : group.childRows.some((c) => c.buyers !== undefined)
+        ? group.childRows.reduce((s, c) => s + (c.buyers || 0), 0)
+        : undefined;
 
-    const childHasViews = group.childRows.some((r) => r.views !== undefined);
-    const childHasClicks = group.childRows.some((r) => r.clicks !== undefined);
-    const childHasCartAdds = group.childRows.some((r) => r.cartAdds !== undefined);
-    const childHasConv = group.childRows.some((r) => r.conversionRate !== undefined && r.conversionRate > 0);
+    const clickRate =
+      parent?.clickRate !== undefined && parent.clickRate > 0
+        ? parent.clickRate
+        : views && views > 0 && clicks !== undefined
+          ? Number(((clicks / views) * 100).toFixed(2))
+          : parent?.clickRate;
 
-    const views =
-      group.parentRow?.views !== undefined && group.parentRow.views > 0
-        ? group.parentRow.views
-        : childHasViews
-          ? group.childRows.reduce((s, r) => s + (r.views || 0), 0)
-          : group.parentRow?.views;
+    const cartRate =
+      views && views > 0 && cartAdds !== undefined
+        ? Number(((cartAdds / views) * 100).toFixed(2))
+        : undefined;
 
-    const clicks =
-      group.parentRow?.clicks !== undefined && group.parentRow.clicks > 0
-        ? group.parentRow.clicks
-        : childHasClicks
-          ? group.childRows.reduce((s, r) => s + (r.clicks || 0), 0)
-          : group.parentRow?.clicks;
+    const conversionRate =
+      parent?.conversionRate !== undefined && parent.conversionRate > 0
+        ? parent.conversionRate
+        : views && views > 0 && unitsSold > 0
+          ? Number(((unitsSold / views) * 100).toFixed(2))
+          : parent?.conversionRate;
 
-    const cartAdds =
-      group.parentRow?.cartAdds !== undefined && group.parentRow.cartAdds > 0
-        ? group.parentRow.cartAdds
-        : childHasCartAdds
-          ? group.childRows.reduce((s, r) => s + (r.cartAdds || 0), 0)
-          : group.parentRow?.cartAdds;
-
-    let conversionRate: number | undefined;
-    if (group.parentRow?.conversionRate !== undefined && group.parentRow.conversionRate > 0) {
-      conversionRate = group.parentRow.conversionRate;
-    } else if (childHasConv) {
-      let weightedSum = 0;
-      let weightTotal = 0;
-      for (const r of group.childRows) {
-        if (r.conversionRate !== undefined && r.conversionRate > 0) {
-          const w = r.views && r.views > 0 ? r.views : r.units > 0 ? r.units : 1;
-          weightedSum += r.conversionRate * w;
-          weightTotal += w;
-        }
-      }
-      conversionRate = weightTotal > 0 ? Number((weightedSum / weightTotal).toFixed(2)) : undefined;
-    } else if (views && views > 0 && roundedUnits > 0) {
-      conversionRate = Number(((roundedUnits / views) * 100).toFixed(2));
-    } else {
-      conversionRate = group.parentRow?.conversionRate;
-    }
-
-    const productName =
-      refRow.rawName ||
-      refRow.rawParent ||
-      refRow.rawProdCode ||
-      refRow.rawSku ||
-      refRow.rawVariant;
-
-    const resolvedParent =
-      refRow.rawParent ||
-      group.childRows.find((r) => r.rawParent)?.rawParent ||
-      '';
     const resolvedProdCode =
       refRow.rawProdCode ||
       group.childRows.find((r) => r.rawProdCode)?.rawProdCode ||
       '';
+    const resolvedParentSku =
+      refRow.rawParentSku ||
+      group.childRows.find((r) => r.rawParentSku)?.rawParentSku ||
+      '';
+
+    // Rule 2: Deleted Product Name Recovery
+    let productName = refRow.rawName;
+    if (isDeletedPlaceholderProductName(productName)) {
+      const childWithRealName = group.childRows.find(
+        (c) => !isDeletedPlaceholderProductName(c.rawName)
+      );
+      if (childWithRealName) {
+        productName = childWithRealName.rawName;
+      } else {
+        const masterHit =
+          (resolvedProdCode && masterByCode.get(resolvedProdCode.toUpperCase())) ||
+          (resolvedParentSku && masterByCode.get(resolvedParentSku.toUpperCase()));
+        if (masterHit) {
+          productName = masterHit.productName;
+        }
+      }
+    }
+    if (!productName) {
+      productName =
+        resolvedParentSku ||
+        resolvedProdCode ||
+        refRow.rawVarSku ||
+        refRow.rawVarName;
+    }
+
+    // Rule 4: Include ALL products (including 0-sales products with views > 0 for Zombie SKU detection)
+    if (
+      unitsSold === 0 &&
+      gmv === 0 &&
+      (views || 0) === 0 &&
+      (clicks || 0) === 0 &&
+      (cartAdds || 0) === 0 &&
+      !resolvedProdCode &&
+      !productName
+    ) {
+      continue;
+    }
+
+    rowIndex += 1;
+
+    const resolvedStatus =
+      refRow.rawProdStatus ||
+      group.childRows.find((r) => r.rawProdStatus)?.rawProdStatus ||
+      undefined;
     const resolvedCategory =
       refRow.rawCategory ||
       group.childRows.find((r) => r.rawCategory)?.rawCategory ||
@@ -901,13 +1292,12 @@ export async function parseProductOverviewFile(
         : `${cleanNorm.slice(0, 12)}-${shortTextHash(productName)}`
       : '';
 
-    const singleVariantSku = !hasChildren ? refRow.rawSku : '';
-    const parentRowSku = group.parentRow?.rawSku || singleVariantSku || '';
+    // Rule 4: `sku` prefers Kode Produk when present so it matches ID Produk in Income & Master HPP
     const baseSku =
-      resolvedParent ||
-      (parentRowSku && parentRowSku !== resolvedProdCode ? parentRowSku : '') ||
-      productSlug ||
       resolvedProdCode ||
+      resolvedParentSku ||
+      refRow.rawVarSku ||
+      productSlug ||
       `PROD-${rowIndex}`;
 
     let sku = baseSku;
@@ -918,7 +1308,26 @@ export async function parseProductOverviewFile(
     }
     seenSkus.add(sku.toUpperCase());
 
-    const parentSku = resolvedParent || resolvedProdCode || sku;
+    const parentSku = resolvedParentSku || resolvedProdCode || sku;
+    const avgSellingPrice = unitsSold > 0 ? Math.round(gmv / unitsSold) : undefined;
+
+    const variations: ProductVariationItem[] | undefined =
+      group.childRows.length > 0
+        ? group.childRows.map((c, cIdx) => ({
+            variationId: c.rawVarId || `VAR-${cIdx + 1}`,
+            variationName: c.rawVarName || c.rawVarSku || `Variasi ${cIdx + 1}`,
+            variationSku: c.rawVarSku || undefined,
+            status: c.rawVarStatus || undefined,
+            unitsSold: useReady ? c.unitsReady : c.unitsCreated,
+            readyToShipUnits: c.unitsReady,
+            gmv: useReady ? c.gmvReady : c.gmvCreated,
+            readyToShipGmv: c.gmvReady,
+            buyers: c.buyers,
+            cartVisitors: c.cartVisitors,
+            cartAdds: c.cartAdds,
+            repeatRate: c.repeatRate,
+          }))
+        : undefined;
 
     parsed.push({
       id: `${sku}__${rowIndex}`,
@@ -926,14 +1335,31 @@ export async function parseProductOverviewFile(
       parentSku,
       productCode: resolvedProdCode || undefined,
       productName,
+      status: resolvedStatus,
       category: resolvedCategory,
-      unitsSold: roundedUnits,
-      gmv: roundedGmv,
+      unitsSold,
+      readyToShipUnits: colUnitsReadyIdx !== -1 ? readyToShipUnits : undefined,
+      gmv,
+      readyToShipGmv: colGmvReadyIdx !== -1 ? readyToShipGmv : undefined,
+      orders,
+      readyToShipOrders,
+      buyers,
       sellingPrice: avgSellingPrice,
       views,
+      uniqueViews,
       clicks,
       cartAdds,
+      cartVisitors,
+      cartConversionPct: parent?.cartConversionPct,
+      clickRate,
+      cartRate,
       conversionRate,
+      repeatRate: parent?.repeatRate,
+      bounceVisitors: parent?.bounceVisitors,
+      bounceRate: parent?.bounceRate,
+      searchClicks: parent?.searchClicks,
+      likes: parent?.likes,
+      variations,
     });
   }
 
@@ -942,18 +1368,20 @@ export async function parseProductOverviewFile(
     warnings.push(`Laporan Produk (${file.name}): kolom berikut tidak ditemukan -> ${missingColumns.join(', ')}.`);
   }
   if (parsed.length === 0) {
-    warnings.push(`Laporan Produk (${file.name}): tidak ada baris SKU dengan penjualan > 0 pada sheet "${bestTable.sheetName}".`);
+    warnings.push(`Laporan Produk (${file.name}): tidak ada baris produk yang valid pada sheet "${selectedTable.sheetName}".`);
   }
 
   return {
     data: parsed,
     warnings,
     missingColumns,
-    detectedSheet: bestTable.sheetName,
+    detectedSheet: selectedTable.sheetName,
     rowCount: parsed.length,
     reportKind: 'sku',
   };
 }
+
+export const parseProductOverview = parseProductOverviewFile;
 
 /**
  * 2. Parser for shopee-shop-stats.xlsx
@@ -3051,8 +3479,16 @@ export function mergeIncomeSkuFeesIntoProducts(
     );
     const marginPercent = p.gmv > 0 ? (netMarginEstimate / p.gmv) * 100 : 0;
 
+    const recoveredName =
+      isDeletedPlaceholderProductName(p.productName) &&
+      feeItem.productName &&
+      !isDeletedPlaceholderProductName(feeItem.productName)
+        ? feeItem.productName
+        : p.productName;
+
     return {
       ...p,
+      productName: recoveredName,
       productCode: p.productCode || (!feeItem.productId.startsWith('NAME::') ? feeItem.productId : undefined),
       adminFee,
       actualFeeTotal,
@@ -3180,7 +3616,7 @@ export function matchProductHpp(
   parentSku: string,
   productName: string,
   masterCogs: MasterCogsItem[]
-): { hppUnit: number; category: string; matchedStatus: HppMatchStatus } {
+): { hppUnit: number; category: string; matchedStatus: HppMatchStatus; matchedName?: string } {
   if (!masterCogs || masterCogs.length === 0) {
     return { hppUnit: 0, category: 'Umum', matchedStatus: 'unmatched' };
   }
@@ -3197,7 +3633,7 @@ export function matchProductHpp(
       return (skuUpper && mSku === skuUpper) || (parentUpper && mSku === parentUpper);
     });
     if (exact) {
-      return { hppUnit: exact.hpp, category: exact.category || 'Umum', matchedStatus: 'exact' };
+      return { hppUnit: exact.hpp, category: exact.category || 'Umum', matchedStatus: 'exact', matchedName: exact.productName };
     }
   }
 
@@ -3221,6 +3657,7 @@ export function matchProductHpp(
       hppUnit: normalizedMatch.hpp,
       category: normalizedMatch.category || 'Umum',
       matchedStatus: 'normalized',
+      matchedName: normalizedMatch.productName,
     };
   }
 
@@ -3285,6 +3722,7 @@ export function matchProductHpp(
         hppUnit: bestItem.hpp,
         category: bestItem.category || 'Umum',
         matchedStatus: 'fuzzy',
+        matchedName: bestItem.productName,
       };
     }
   }
@@ -3312,8 +3750,17 @@ export function recalculatePeriodWithCatalog(
     const netMarginEstimate = Math.round(prod.gmv - estFee - totalHpp - adSpendShare);
     const marginPercent = prod.gmv > 0 ? (netMarginEstimate / prod.gmv) * 100 : 0;
 
+    const recoveredName =
+      isDeletedPlaceholderProductName(prod.productName) &&
+      match.matchedStatus !== 'unmatched' &&
+      match.matchedName &&
+      !isDeletedPlaceholderProductName(match.matchedName)
+        ? match.matchedName
+        : prod.productName;
+
     return {
       ...prod,
+      productName: recoveredName,
       category: match.matchedStatus !== 'unmatched' ? match.category : prod.category,
       hppUnit,
       totalHpp,
@@ -3601,11 +4048,21 @@ export function aggregateYtdPeriod(
       const existing = productMap.get(key);
       if (existing) {
         existing.unitsSold += prod.unitsSold;
+        existing.readyToShipUnits = (existing.readyToShipUnits || 0) + (prod.readyToShipUnits || 0);
         existing.gmv += prod.gmv;
+        existing.readyToShipGmv = (existing.readyToShipGmv || 0) + (prod.readyToShipGmv || 0);
+        existing.orders = (existing.orders || 0) + (prod.orders || 0);
+        existing.readyToShipOrders = (existing.readyToShipOrders || 0) + (prod.readyToShipOrders || 0);
+        existing.buyers = (existing.buyers || 0) + (prod.buyers || 0);
         existing.totalHpp += prod.totalHpp;
         existing.views = (existing.views || 0) + (prod.views || 0);
+        existing.uniqueViews = (existing.uniqueViews || 0) + (prod.uniqueViews || 0);
         existing.clicks = (existing.clicks || 0) + (prod.clicks || 0);
         existing.cartAdds = (existing.cartAdds || 0) + (prod.cartAdds || 0);
+        existing.cartVisitors = (existing.cartVisitors || 0) + (prod.cartVisitors || 0);
+        existing.bounceVisitors = (existing.bounceVisitors || 0) + (prod.bounceVisitors || 0);
+        existing.searchClicks = (existing.searchClicks || 0) + (prod.searchClicks || 0);
+        existing.likes = (existing.likes || 0) + (prod.likes || 0);
         existing.adRevenue = (existing.adRevenue || 0) + (prod.adRevenue || 0);
         existing.adImpressions = (existing.adImpressions || 0) + (prod.adImpressions || 0);
         existing.adClicks = (existing.adClicks || 0) + (prod.adClicks || 0);
@@ -3627,8 +4084,8 @@ export function aggregateYtdPeriod(
             ? Number((((existing.clicks || 0) / (existing.views || 1)) * 100).toFixed(2))
             : existing.clickRate;
         existing.cartRate =
-          (existing.clicks || 0) > 0
-            ? Number((((existing.cartAdds || 0) / (existing.clicks || 1)) * 100).toFixed(2))
+          (existing.views || 0) > 0
+            ? Number((((existing.cartAdds || 0) / (existing.views || 1)) * 100).toFixed(2))
             : existing.cartRate;
         existing.conversionRate =
           (existing.views || 0) > 0 ? Number(((existing.unitsSold / (existing.views || 1)) * 100).toFixed(2)) : existing.conversionRate;
