@@ -5525,6 +5525,9 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                           : smartHppAnalysis
                             ? computeRecommendedInputHpp(smartHppAnalysis, qtyNum)
                             : 0;
+                        const hasUnmatchedSegments =
+                          !hasManualOverride &&
+                          Boolean(smartHppAnalysis && smartHppAnalysis.unmatchedSegments.length > 0);
                         const isHppSynced = (hasManualOverride || Boolean(smartHppAnalysis))
                           ? Math.abs(totalHppCard - expectedTotalHpp) <= 1
                           : false;
@@ -5686,7 +5689,7 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                                           type="button"
                                           onClick={() => handleOpenDetectionEditor(draft, smartHppAnalysis, qtyNum)}
                                           className={`min-h-[36px] sm:min-h-0 text-[11px] font-bold px-2.5 py-1 sm:px-2 sm:py-0.5 rounded-sm border flex items-center gap-1 flex-wrap cursor-pointer transition-colors text-left ${
-                                            isHppSynced
+                                            isHppSynced && !hasUnmatchedSegments
                                               ? hasManualOverride
                                                 ? "bg-indigo-50 text-indigo-800 border-indigo-300 hover:bg-indigo-100"
                                                 : "bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100"
@@ -5695,7 +5698,7 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                                           title={`Klik untuk edit deteksi (${displayGroups.length} produk): ${displayGroups
                                             .map((g) => `${g.namaProduk}${g.qty > 1 ? ` ×${g.qty}` : ""} (Rp ${g.subtotal.toLocaleString("id-ID")})`)
                                             .join(" + ")} = Total HPP Rp ${expectedTotalHpp.toLocaleString("id-ID")}${
-                                            !hasManualOverride && smartHppAnalysis && smartHppAnalysis.unmatchedSegments.length > 0
+                                            hasUnmatchedSegments && smartHppAnalysis
                                               ? ` | Belum ada di daftar: ${smartHppAnalysis.unmatchedSegments.join(", ")}`
                                               : ""
                                           }`}
@@ -5707,6 +5710,8 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                                             <span>
                                               {displayGroups[0].namaProduk}: Rp{" "}
                                               {expectedTotalHpp.toLocaleString("id-ID")}
+                                              {hasUnmatchedSegments && smartHppAnalysis &&
+                                                ` (+ ${smartHppAnalysis.unmatchedSegments.length} blm terdeteksi)`}
                                             </span>
                                           ) : (
                                             <span>
@@ -5721,9 +5726,7 @@ function AppContent({ sharedProducts, sharedBanners, sharedBranding, sharedLoadi
                                                 ` + ${displayGroups.length - 2} lainnya`}
                                               {` • Total HPP: Rp ${expectedTotalHpp.toLocaleString("id-ID")}`}
                                               {hasManualOverride && " (Manual)"}
-                                              {!hasManualOverride &&
-                                                smartHppAnalysis &&
-                                                smartHppAnalysis.unmatchedSegments.length > 0 &&
+                                              {hasUnmatchedSegments && smartHppAnalysis &&
                                                 ` (${smartHppAnalysis.unmatchedSegments.length} blm ada)`}
                                             </span>
                                           )}

@@ -154,9 +154,16 @@ function normalizeDsPhrase(raw: string): string {
     .replace(/\bkitty\s*[-_]?\s*kawaii\b/g, "kitty kawaii")
     .replace(/\bnew\s*[-_]?\s*bluk\b/g, "newbluk")
     .replace(/\bnmd\b/g, "new more dubai")
+    .replace(/(?<!\bprincess\s+)\bi\s*[-_]?\s*reborn\b/g, "princess ireborn")
     .replace(/\bsclera\b/g, "scelera")
     .replace(/\beyes\s*m\b/g, "eyesm")
+    .replace(/\bcontacts?\b/g, "contact")
+    .replace(/\bdrops?\b/g, "drops")
+    .replace(/\blenses\b/g, "lens")
+    .replace(/\bcolours?\b|\bcolors?\b/g, "color")
     .replace(/\btransparent\b|\btransparan\b/g, "transparant")
+    .replace(/\bcharacter\b/g, "karakter")
+    .replace(/\bcapsules?\b/g, "kapsul")
     .replace(/\blens\s*case\b/g, "lenscase")
     .replace(/\balat\s+pakai\s+softlens\b/g, "alat pasang softlens")
     .replace(/\bpencuci\s+manual\b/g, "pencuci softlens manual")
@@ -251,19 +258,27 @@ export function findSmartDsHppMatch(
     const hasCompactMatch =
       compactCand.length >= 4 && compactInput.includes(compactCand);
 
-    // Wajib cocok penuh untuk nama pendek (<= 2 token atau mengandung token <= 3 huruf seperti EOS, O2, A+)
-    const hasVeryShortToken = candTokens.some((t) => t.length <= 3);
+    // Wajib cocok persis untuk token pendek (<= 3 huruf seperti EOS, O2, A+, X2) agar tidak salah tangkap,
+    // sementara token panjang (>= 4 huruf) boleh memakai partial match selama coverage >= 0.75
+    const shortNonMlTokens = candTokens.filter((t) => t.length <= 3 && !/^\d+ml$/.test(t));
     if (!hasPhraseMatch && !hasCompactMatch) {
-      if (candTokens.length === 1 && coverage < 0.85) continue;
-      if (hasVeryShortToken && coverage < 1) {
-        // Pengecualian untuk produk cairan dengan token unik seperti "A+ 10ml" / "O2 15ml" saat user tidak menulis ml
-        const nonMlTokens = candTokens.filter((t) => !/^\d+ml$/.test(t));
-        const nonMlMatched = nonMlTokens.every((t) => inputTokenSet.has(t));
-        if (!(nonMlMatched && nonMlTokens.length > 0 && inputMls.length === 0)) {
+      if (candTokens.length === 1) {
+        if (candTokens[0].length <= 3) {
+          if (!inputTokenSet.has(candTokens[0])) continue;
+        } else if (coverage < 0.85) {
           continue;
         }
-      } else if (coverage < 0.75) {
-        continue;
+      } else {
+        const allShortTokensMatched = shortNonMlTokens.every((t) => inputTokenSet.has(t));
+        if (!allShortTokensMatched) {
+          continue;
+        }
+        // Pengecualian untuk produk cairan dengan token pendek + ml seperti "A+ 10ml" / "O2 15ml" saat user tidak menulis ml
+        const nonMlTokens = candTokens.filter((t) => !/^\d+ml$/.test(t));
+        const nonMlMatched = nonMlTokens.length > 0 && nonMlTokens.every((t) => inputTokenSet.has(t));
+        if (coverage < 0.75 && !(nonMlMatched && inputMls.length === 0)) {
+          continue;
+        }
       }
     }
 
@@ -315,7 +330,10 @@ export interface DsHppAnalysisResult {
   unmatchedSegments: string[];
 }
 
-const X2_BRAND_FOLLOWERS = /^(clear|ice|russian|comfort|contact|sol)\b/i;
+const X2_BRAND_FOLLOWERS = /^(clear|ice|russian|comfort|contacts?|drops?|sol\s*[-_]?\s*8|sol|macaron|sanso|bio|baby|piccadilly|glam|exoticon)\b/i;
+
+const DS_UNIT_PATTERN =
+  "pasang|psg|psng|pair|pairs|botol|btl|btol|bottle|bottles|pcs|pc|piece|pieces|box|boxes|kotak|ktk|dus|kardus|dos|pack|pak|packs|bungkus|bks|bkus|bgks|set|sets|unit|units|buah|bh|biji|bj|tube|cup|cups|sachet|sct|sch|strip|vial|ampul|lusin|lsn|kaleng|klg|jar|pouch|lembar|lbr|roll|rol|x|×";
 
 function extractQtyAndCleanSegment(rawSeg: string): {
   cleaned: string;
@@ -329,8 +347,11 @@ function extractQtyAndCleanSegment(rawSeg: string): {
   let qty = 1;
   let hasExplicitQty = false;
 
-  // 1. Cek suffix dalam kurung: "(x2)", "(2x)", "(2 psg)", "(qty: 2)", "(2)" (hati-hati jangan tangkap (-2.00))
-  const parenQtyRegex = /\(\s*(?:(?:x|×|qty\s*:?)\s*(\d{1,3})|(\d{1,3})\s*(?:pasang|psg|pair|pairs|botol|btl|pcs|pc|box|kotak|x|×))\s*\)\s*$/i;
+  // 1. Cek suffix dalam kurung: "(x2)", "(2x)", "(2 psg)", "(2 pcs)", "(qty: 2)" (hati-hati jangan tangkap (-2.00))
+  const parenQtyRegex = new RegExp(
+    `\\(\\s*(?:(?:x|×|qty\\s*:?)\\s*(\\d{1,3})|(\\d{1,3})\\s*(?:${DS_UNIT_PATTERN}))\\s*\\)\\s*$`,
+    "i"
+  );
   const parenMatch = s.match(parenQtyRegex);
   if (parenMatch) {
     const parsed = parseInt(parenMatch[1] || parenMatch[2], 10);
@@ -341,10 +362,12 @@ function extractQtyAndCleanSegment(rawSeg: string): {
     }
   }
 
-  // 2. Cek suffix di akhir teks tanpa kurung: "x2", "×2", "2x", "2 psg", "2 botol"
+  // 2. Cek suffix di akhir teks tanpa kurung: "x2", "×2", "2x", "2 psg", "2 botol", "2 pcs", "2 set", "qty: 2"
   if (!hasExplicitQty) {
-    const endXMatch = s.match(/(?:^|\s)(?:x|×)\s*(\d{1,3})\s*$/i);
-    const endUnitMatch = s.match(/\s+(\d{1,3})\s*(?:pasang|psg|pair|pairs|botol|btl|pcs|pc|box|kotak|x|×)\s*$/i);
+    const endXMatch = s.match(/(?:^|\s)(?:x|×|qty\s*:?)\s*(\d{1,3})\s*$/i);
+    const endUnitMatch = s.match(
+      new RegExp(`\\s+(\\d{1,3})\\s*(?:${DS_UNIT_PATTERN})\\s*$`, "i")
+    );
     if (endXMatch) {
       const parsed = parseInt(endXMatch[1], 10);
       if (!isNaN(parsed) && parsed > 0) {
@@ -362,13 +385,28 @@ function extractQtyAndCleanSegment(rawSeg: string): {
     }
   }
 
-  // 3. Cek prefix di awal teks: "2x ...", "1psg ...", "2 botol ...", "x2 ..." (kecuali merek "X2 Clear", "X2 Ice", dll)
+  // 3. Cek prefix di awal teks: "2x ...", "1psg ...", "2 botol ...", "1set ...", "1pack ...", "x2 ..." (kecuali merek "X2 Clear", "X2 Contacts", dll)
   if (!hasExplicitQty) {
-    const prefixNumUnit = s.match(/^(\d{1,3})\s*(?:pasang|psg|pair|pairs|botol|btl|pcs|pc|box|kotak|x|×)\s+(.+)$/i);
-    const prefixXNum = s.match(/^[x×]\s*(\d{1,3})\s+(.+)$/i);
+    const prefixQtyPrefix = s.match(
+      new RegExp(
+        `^qty\\s*:?\\s*(\\d{1,3})\\s*(?:${DS_UNIT_PATTERN})?(?:\\s+|[:\\-–]\\s*)(.+)$`,
+        "i"
+      )
+    );
+    const prefixNumUnit = s.match(
+      new RegExp(`^(\\d{1,3})\\s*(?:${DS_UNIT_PATTERN})(?:\\s+|[:\\-–]\\s*)(.+)$`, "i")
+    );
+    const prefixXNum = s.match(/^[x×]\s*(\d{1,3})(?:\s+|[:\-–]\s*)(.+)$/i);
     const prefixBareNum = s.match(/^(\d{1,2})\s+(?=[a-zA-Z\[])(.+)$/);
 
-    if (prefixNumUnit) {
+    if (prefixQtyPrefix) {
+      const parsed = parseInt(prefixQtyPrefix[1], 10);
+      if (!isNaN(parsed) && parsed > 0) {
+        qty = parsed;
+        hasExplicitQty = true;
+        s = prefixQtyPrefix[2].trim();
+      }
+    } else if (prefixNumUnit) {
       const parsed = parseInt(prefixNumUnit[1], 10);
       if (!isNaN(parsed) && parsed > 0) {
         qty = parsed;
@@ -456,11 +494,13 @@ export function analyzeDsHpp(
     .map((l) => l.trim())
     .filter(Boolean);
 
+  const continuationUnitRegex = new RegExp(
+    `^(?:variasi\\s*:|[x×]\\s*\\d+\\s*$|\\d+\\s*(?:${DS_UNIT_PATTERN})\\s*$|rp\\s*[\\d.,]+|\\[grosir\\])`,
+    "i"
+  );
   const mergedLines: string[] = [];
   for (const line of rawLines) {
-    const isContinuation =
-      /^(?:variasi\s*:|[x×]\s*\d+\s*$|\d+\s*[x×]\s*$|rp\s*[\d.,]+|\[grosir\])/i.test(line) &&
-      mergedLines.length > 0;
+    const isContinuation = continuationUnitRegex.test(line) && mergedLines.length > 0;
     if (isContinuation) {
       mergedLines[mergedLines.length - 1] = `${mergedLines[mergedLines.length - 1]} ${line}`;
     } else {
@@ -470,13 +510,21 @@ export function analyzeDsHpp(
 
   // 2. Pecah tiap baris berdasarkan pemisah eksplisit multi-item:
   //    ';', '|', '&', ' dan ', '+' (dengan melindungi 'A+' dan '+2.00' lens power),
-  //    serta batas qty inline seperti "1psg Kitty Kawaii 1btl A+ 10ml"
+  //    serta batas qty inline seperti "1psg Kitty Kawaii 1btl A+ 10ml" atau "1x X2 Contacts Drops 15ml 1psg New More Dubai"
+  const inlineSplitRegex = new RegExp(
+    `\\s+(?<!\\bisi\\s)(?<!\\()(?=\\d{1,3}\\s*(?:${DS_UNIT_PATTERN})\\s+[a-zA-Z\\[(])`,
+    "i"
+  );
+  const unitProtectionList = DS_UNIT_PATTERN;
   const primarySegments: string[] = [];
   for (const line of mergedLines) {
     // Lindungi A+ agar '+' tidak membelah 'A+'
     let safe = line.replace(/\b(a)\s*\+/gi, "$1__APLUS__");
     // Lindungi tanda '+' untuk power lensa (e.g. "+2.00", "+1,50")
-    safe = safe.replace(/\+(\d+(?:[.,]\d+)?\b(?!\s*(?:ml|x|×|psg|pasang|btl|botol|pcs|pc|box|kotak)))/gi, "__PWRPLUS__$1");
+    safe = safe.replace(
+      new RegExp(`\\+(\\d+(?:[.,]\\d+)?\\b(?!\\s*(?:ml|${unitProtectionList})))`, "gi"),
+      "__PWRPLUS__$1"
+    );
     // Lindungi koma desimal pada minus/diameter (e.g. "-2,00", "14,50")
     safe = safe.replace(/(\d),(\d)/g, "$1.$2");
 
@@ -487,9 +535,9 @@ export function analyzeDsHpp(
       .filter(Boolean);
 
     for (const part of hardParts) {
-      // Pecah inline bila ada pola qty berunit di tengah kalimat: e.g. "1psg Kitty Kawaii 1btl A+ 10ml"
+      // Pecah inline bila ada pola qty berunit di tengah kalimat
       const inlineSplit = part
-        .split(/\s+(?=\d{1,3}\s*(?:pasang|psg|botol|btl|pcs|pc|box|kotak)\s+[a-zA-Z])/i)
+        .split(inlineSplitRegex)
         .map((p) =>
           p
             .replace(/__APLUS__/g, "+")
