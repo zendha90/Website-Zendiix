@@ -1,22 +1,35 @@
 import { Product } from "../services";
-import { SupplierConfig } from "./supplierConfigs";
+import {
+  DEFAULT_SHOPEE_PRODUCT_KEYWORDS,
+  DoubleQtyRuleMode,
+  SupplierConfig,
+  SupplierTextReplacement,
+} from "./supplierConfigs";
+
+export interface ParsedIncomingLineItem {
+  rawName: string;
+  qty: number;
+  detectedUnit?: string;
+  isAlreadyDoubled?: boolean;
+  appliedMultiplier?: number;
+}
 
 export function parseProductName(name: string) {
   const clean = name.trim();
-  
+
   // Match the power suffix at the end of the string:
   // e.g. "-10,00", "Plano", "-1.50", "+2.00", etc.
   const powerRegex = /([-+–—−]?\s*\d+(?:[.,]\d+)?|normal|plano)$/i;
   const match = clean.match(powerRegex);
-  
+
   if (match) {
     const powerStr = match[1].toLowerCase().trim();
     // Strip the matched power from the end of the string
     let baseName = clean.substring(0, clean.length - match[0].length).trim();
-    
+
     // Also strip any trailing separators from baseName (like space, hyphen, plus)
     baseName = baseName.replace(/[-+–—−\s]+$/, "").trim();
-    
+
     let power = 0;
     if (powerStr === "normal" || powerStr === "plano") {
       power = 0;
@@ -29,184 +42,577 @@ export function parseProductName(name: string) {
     }
     return { baseName, power };
   }
-  
+
   return { baseName: clean, power: 0 };
 }
 
-
-export function applyGlobalReplacements(name: string, replacements: { old: string; new: string }[]) {
-  const sortedReps = [...replacements]
-    .filter(r => r.old.trim() !== "")
+export function applyGlobalReplacements(
+  name: string,
+  replacements: { old: string; new: string }[]
+) {
+  const sortedReps = [...(replacements || [])]
+    .filter((r) => r && r.old.trim() !== "")
     .sort((a, b) => b.old.length - a.old.length);
 
   let result = name;
   for (const rep of sortedReps) {
     if (result.toUpperCase().includes(rep.old.toUpperCase())) {
-      // Escape special chars and replace globally (case-insensitive)
-      const escapedOld = rep.old.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const escapedOld = rep.old.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       const regex = new RegExp(escapedOld, "gi");
       result = result.replace(regex, rep.new);
     }
   }
-  return result.trim();
+  return result.replace(/\s+/g, " ").trim();
 }
 
-export function parseFormatAkumaucantik(text: string, replacements: { old: string; new: string }[], config: SupplierConfig) {
+function escapeRegexLiteral(val: string): string {
+  return val.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function shouldSkipLineByConfig(line: string, config: SupplierConfig): boolean {
+  const skipList =
+    config.skipLineKeywords && config.skipLineKeywords.length > 0
+      ? config.skipLineKeywords
+      : ["❌"];
+  const lowerLine = line.toLowerCase();
+  return skipList.some((kw) => {
+    const cleanKw = kw.trim();
+    if (!cleanKw) return false;
+    return lowerLine.includes(cleanKw.toLowerCase());
+  });
+}
+
+function stripUnwantedWords(text: string, unwantedWords?: string[]): string {
+  if (!unwantedWords || unwantedWords.length === 0) return text;
+  let result = text;
+  const sorted = [...unwantedWords]
+    .map((w) => w.trim())
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+  for (const word of sorted) {
+    result = result.replace(new RegExp(escapeRegexLiteral(word), "gi"), " ");
+  }
+  return result.replace(/\s+/g, " ").trim();
+}
+
+function cleanInputLine(rawLine: string, config: SupplierConfig): string {
+  let s = rawLine.trim();
+  if (!s) return "";
+
+  if (config.stripCheckmarks !== false) {
+    s = s.replace(/^[•\-\*]\s*/, "");
+    s = s.replace(/✅|[\u2705\u2611\uFE0F\u2611]/g, "");
+  }
+
+  s = stripUnwantedWords(s, config.unwantedWords);
+  s = s.replace(/\s+/g, " ").trim();
+  return s;
+}
+
+function stripTrailingPrice(name: string, enabled?: boolean): string {
+  if (!enabled) return name;
+  return name
+    .replace(/\s*(?:@\s*|Rp\.?\s*)[\d\.,]+(?:\s*\/\s*\w+)?$/i, "")
+    .trim();
+}
+
+function applyAllReplacements(
+  name: string,
+  config: SupplierConfig,
+  globalReplacements: SupplierTextReplacement[],
+  extraSupplierReplacements?: SupplierTextReplacement[]
+): string {
+  let out = name;
+  if (config.replacements && config.replacements.length > 0) {
+    out = applyGlobalReplacements(out, config.replacements);
+  }
+  if (extraSupplierReplacements && extraSupplierReplacements.length > 0) {
+    out = applyGlobalReplacements(out, extraSupplierReplacements);
+  }
+  if (globalReplacements && globalReplacements.length > 0) {
+    out = applyGlobalReplacements(out, globalReplacements);
+  }
+  out = stripUnwantedWords(out, config.unwantedWords);
+  return out.replace(/\s+/g, " ").trim();
+}
+
+function buildUnitRegexPart(config: SupplierConfig): string {
+  const baseUnits = [
+    "pasang",
+    "psg",
+    "ps",
+    "pair",
+    "pairs",
+    "botol",
+    "btl",
+    "pcs",
+    "pc",
+    "box",
+    "kotak",
+    "pack",
+    "pak",
+    "set",
+    "lusin",
+    "lsn",
+    "bungkus",
+    "bks",
+    "unit",
+    "buah",
+    "bh",
+    "x",
+    "×",
+  ];
+  const customUnits = (config.doubleUnits || [])
+    .map((u) => u.trim().toLowerCase())
+    .filter(Boolean);
+  const all = Array.from(new Set([...customUnits, ...baseUnits])).sort(
+    (a, b) => b.length - a.length
+  );
+  return all.map(escapeRegexLiteral).join("|");
+}
+
+function evaluateDoubleQtyRule(
+  qty: number,
+  unit: string,
+  name: string,
+  config: SupplierConfig,
+  fallbackMode: DoubleQtyRuleMode
+): { qty: number; isAlreadyDoubled: boolean; appliedMultiplier?: number } {
+  const mode: DoubleQtyRuleMode = config.doubleQtyMode || fallbackMode;
+  const multiplier =
+    typeof config.doubleMultiplier === "number" && config.doubleMultiplier > 1
+      ? config.doubleMultiplier
+      : 2;
+
+  if (mode === "off") {
+    return { qty, isAlreadyDoubled: false };
+  }
+
+  const normUnit = (unit || "").toLowerCase().trim();
+  const normName = (name || "").toLowerCase();
+
+  const doubleUnits = (config.doubleUnits || [])
+    .map((u) => u.toLowerCase().trim())
+    .filter(Boolean);
+  const doubleKeywords = (config.doubleKeywords || [])
+    .map((kw) => kw.toLowerCase().trim())
+    .filter(Boolean);
+
+  const unitMatch = normUnit !== "" && doubleUnits.includes(normUnit);
+  const keywordMatch = doubleKeywords.some((kw) => normName.includes(kw));
+
+  let triggered = false;
+  switch (mode) {
+    case "always":
+      triggered = true;
+      break;
+    case "unit_only":
+      triggered = unitMatch;
+      break;
+    case "keyword_only":
+      triggered = keywordMatch;
+      break;
+    case "unit_and_keyword":
+      triggered = unitMatch && keywordMatch;
+      break;
+    case "unit_or_keyword":
+      triggered = unitMatch || keywordMatch;
+      break;
+  }
+
+  if (triggered) {
+    return {
+      qty: Math.max(1, Math.round(qty * multiplier)),
+      isAlreadyDoubled: true,
+      appliedMultiplier: multiplier,
+    };
+  }
+  return { qty, isAlreadyDoubled: false };
+}
+
+export function parseFormatQtyUnitName(
+  text: string,
+  replacements: SupplierTextReplacement[],
+  config: SupplierConfig,
+  defaultDoubleMode: DoubleQtyRuleMode = "unit_and_keyword"
+): ParsedIncomingLineItem[] {
   const lines = text.split(/\r?\n/);
-  const list: { rawName: string; qty: number; detectedUnit?: string; isAlreadyDoubled?: boolean }[] = [];
+  const list: ParsedIncomingLineItem[] = [];
+  const unitRegexStr = buildUnitRegexPart(config);
+  const lineRegex = new RegExp(`^(\\d+)\\s*(${unitRegexStr})?(?:\\s+|(?=[A-Za-z]))(.+)$`, "i");
 
-  for (let line of lines) {
-    let cleanLine = line.trim();
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    if (shouldSkipLineByConfig(trimmed, config)) continue;
+
+    const cleanLine = cleanInputLine(trimmed, config);
     if (!cleanLine) continue;
 
-    // 1. Jika ada tanda silang, langsung SKIP
-    if (/❌/.test(cleanLine)) continue;
-
-    // 2. Bersihkan dari emoji centang atau checkbox
-    cleanLine = cleanLine.replace(/✅|[\u2705\u2611\uFE0F\u2611]/g, "");
-
-    // 3. Bersihkan spasi berlebih
-    cleanLine = cleanLine.replace(/\s+/g, " ").trim();
-
-    if (!cleanLine) continue;
-
-    // 5. Cocokkan format: 1psg NAMA-BARANG (misal: 1 psg maki, 2 botol serum)
-    const match = cleanLine.match(/^(\d+)\s*(pasang|psg|botol|btl)?\s*(.+)$/i);
+    const match = cleanLine.match(lineRegex);
     if (!match) continue;
 
-    let qty = parseInt(match[1], 10);
-    const unit = match[2] ? match[2].toLowerCase() : "";
-    let name = match[3].trim();
+    const rawQty = parseInt(match[1], 10);
+    if (isNaN(rawQty) || rawQty <= 0) continue;
 
-    let isAlreadyDoubled = false;
-    
-    // Check dynamic unit and dynamic keyword double trigger
-    const isDoubleUnit = config.doubleUnits.some(
-      (u) => u.toLowerCase().trim() === unit
-    );
-    const hasDoubleKeyword = config.doubleKeywords.some(
-      (kw) => name.toLowerCase().includes(kw.toLowerCase().trim())
-    );
+    const unit = match[2] ? match[2].toLowerCase().trim() : "";
+    let name = stripTrailingPrice(match[3].trim(), config.stripPriceAtEnd);
+    if (!name) continue;
 
-    if (isDoubleUnit && hasDoubleKeyword) {
-      qty *= 2;
-      isAlreadyDoubled = true;
-    }
+    const evalRes = evaluateDoubleQtyRule(rawQty, unit, name, config, defaultDoubleMode);
+    name = applyAllReplacements(name, config, replacements);
+    if (!name) continue;
 
-    // Apply replacements
-    name = applyGlobalReplacements(name, replacements);
-
-    list.push({ rawName: name, qty, detectedUnit: unit, isAlreadyDoubled });
+    list.push({
+      rawName: name,
+      qty: evalRes.qty,
+      detectedUnit: unit,
+      isAlreadyDoubled: evalRes.isAlreadyDoubled,
+      appliedMultiplier: evalRes.appliedMultiplier,
+    });
   }
+
   return list;
 }
 
-export function parseFormatKim(text: string, replacementsKim: { old: string; new: string }[], replacementsGlobal: { old: string; new: string }[], config: SupplierConfig) {
+export function parseFormatNameQtyUnit(
+  text: string,
+  replacements: SupplierTextReplacement[],
+  config: SupplierConfig,
+  defaultDoubleMode: DoubleQtyRuleMode = "unit_or_keyword"
+): ParsedIncomingLineItem[] {
   const lines = text.split(/\r?\n/);
-  const list: { rawName: string; qty: number; detectedUnit?: string; isAlreadyDoubled?: boolean }[] = [];
+  const list: ParsedIncomingLineItem[] = [];
+  const unitRegexStr = buildUnitRegexPart(config);
+
+  const parenRegex = new RegExp(
+    `\\(\\s*(?:(?:x|×|qty\\s*:?)\\s*(\\d{1,4})|(\\d{1,4})\\s*(${unitRegexStr})?)\\s*\\)\\s*$`,
+    "i"
+  );
+  const endXRegex = /(?:^|\s)(?:x|×|qty\s*:?)\s*(\d{1,4})\s*$/i;
+  const endUnitRegex = new RegExp(`\\s+(\\d{1,4})\\s*(${unitRegexStr})\\s*$`, "i");
+  const endDashQtyRegex = /(?:\s+[-–—:=]\s*|\s+)(\d{1,3})\s*$/;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    if (shouldSkipLineByConfig(trimmed, config)) continue;
+
+    let cleanLine = cleanInputLine(trimmed, config);
+    cleanLine = stripTrailingPrice(cleanLine, config.stripPriceAtEnd);
+    if (!cleanLine) continue;
+
+    let rawQty = 1;
+    let unit = "";
+    let name = cleanLine;
+
+    const parenMatch = name.match(parenRegex);
+    if (parenMatch) {
+      const q = parseInt(parenMatch[1] || parenMatch[2], 10);
+      if (!isNaN(q) && q > 0) {
+        rawQty = q;
+        unit = parenMatch[3] ? parenMatch[3].toLowerCase().trim() : "";
+        name = name.slice(0, parenMatch.index).trim();
+      }
+    } else {
+      const endXMatch = name.match(endXRegex);
+      const endUnitMatch = name.match(endUnitRegex);
+      if (endUnitMatch) {
+        const q = parseInt(endUnitMatch[1], 10);
+        if (!isNaN(q) && q > 0) {
+          rawQty = q;
+          unit = endUnitMatch[2] ? endUnitMatch[2].toLowerCase().trim() : "";
+          name = name.slice(0, endUnitMatch.index).trim();
+        }
+      } else if (endXMatch) {
+        const q = parseInt(endXMatch[1], 10);
+        if (!isNaN(q) && q > 0) {
+          rawQty = q;
+          unit = "x";
+          name = name.slice(0, endXMatch.index).trim();
+        }
+      } else {
+        // Only treat bare trailing integer as qty if it is NOT a minus/decimal power like -2.00 or -3
+        const tailCheck = name.match(endDashQtyRegex);
+        if (tailCheck && !/[-+]\s*\d+$/.test(name) && !/\d+[.,]\d+$/.test(name)) {
+          const q = parseInt(tailCheck[1], 10);
+          if (!isNaN(q) && q > 0) {
+            rawQty = q;
+            name = name.slice(0, tailCheck.index).trim();
+          }
+        }
+      }
+    }
+
+    if (!name) continue;
+    const evalRes = evaluateDoubleQtyRule(rawQty, unit, name, config, defaultDoubleMode);
+    name = applyAllReplacements(name, config, replacements);
+    if (!name) continue;
+
+    list.push({
+      rawName: name,
+      qty: evalRes.qty,
+      detectedUnit: unit,
+      isAlreadyDoubled: evalRes.isAlreadyDoubled,
+      appliedMultiplier: evalRes.appliedMultiplier,
+    });
+  }
+
+  return list;
+}
+
+export function parseFormatTabQtyName(
+  text: string,
+  replacements: SupplierTextReplacement[],
+  config: SupplierConfig,
+  defaultDoubleMode: DoubleQtyRuleMode = "unit_or_keyword"
+): ParsedIncomingLineItem[] {
+  const lines = text.split(/\r?\n/);
+  const list: ParsedIncomingLineItem[] = [];
+  const unitRegexStr = buildUnitRegexPart(config);
+  const qtyColRegex = new RegExp(`^(?:[x×]\\s*)?(\\d{1,5})\\s*(${unitRegexStr})?$`, "i");
+  const pureUnitRegex = new RegExp(`^(${unitRegexStr})$`, "i");
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    if (shouldSkipLineByConfig(trimmed, config)) continue;
+
+    // Strip bullets/checkmarks without collapsing tabs so column boundaries remain intact
+    let lineForSplit = trimmed;
+    if (config.stripCheckmarks !== false) {
+      lineForSplit = lineForSplit
+        .replace(/^[•\-\*]\s*/, "")
+        .replace(/✅|[\u2705\u2611\uFE0F\u2611]/g, "");
+    }
+    if (!lineForSplit.trim()) continue;
+
+    const delimiter = lineForSplit.includes("\t")
+      ? "\t"
+      : lineForSplit.includes(";")
+        ? ";"
+        : ",";
+    const cols = lineForSplit
+      .split(delimiter)
+      .map((c) => c.trim())
+      .filter(Boolean);
+
+    if (cols.length < 2) {
+      // Fallback to qty-unit-name if single column
+      const fallback = parseFormatQtyUnitName(
+        lineForSplit,
+        replacements,
+        config,
+        defaultDoubleMode
+      );
+      list.push(...fallback);
+      continue;
+    }
+
+    let rawQty = 1;
+    let unit = "";
+    let nameParts: string[] = [];
+
+    const firstQty = cols[0].match(qtyColRegex);
+    const lastQty = cols[cols.length - 1].match(qtyColRegex);
+
+    if (firstQty) {
+      rawQty = parseInt(firstQty[1], 10) || 1;
+      unit = firstQty[2] ? firstQty[2].toLowerCase().trim() : "";
+      nameParts = cols.slice(1);
+      // Check if second column is purely a unit (e.g. "2 \t pasang \t Maki Gray")
+      if (!unit && nameParts.length >= 2 && pureUnitRegex.test(nameParts[0])) {
+        unit = nameParts[0].toLowerCase().trim();
+        nameParts = nameParts.slice(1);
+      }
+    } else if (lastQty) {
+      rawQty = parseInt(lastQty[1], 10) || 1;
+      unit = lastQty[2] ? lastQty[2].toLowerCase().trim() : "";
+      nameParts = cols.slice(0, -1);
+      // Check if column right before qty is purely a unit (e.g. "Maki Gray \t pasang \t 2")
+      if (
+        !unit &&
+        nameParts.length >= 2 &&
+        pureUnitRegex.test(nameParts[nameParts.length - 1])
+      ) {
+        unit = nameParts[nameParts.length - 1].toLowerCase().trim();
+        nameParts = nameParts.slice(0, -1);
+      }
+    } else {
+      // Try finding any column matching pure qty
+      const qtyColIdx = cols.findIndex((c) => qtyColRegex.test(c));
+      if (qtyColIdx >= 0) {
+        const m = cols[qtyColIdx].match(qtyColRegex)!;
+        rawQty = parseInt(m[1], 10) || 1;
+        unit = m[2] ? m[2].toLowerCase().trim() : "";
+        nameParts = cols.filter((_, idx) => idx !== qtyColIdx);
+        if (!unit && nameParts.length >= 2) {
+          const unitIdx = nameParts.findIndex((p) => pureUnitRegex.test(p));
+          if (unitIdx >= 0) {
+            unit = nameParts[unitIdx].toLowerCase().trim();
+            nameParts = nameParts.filter((_, idx) => idx !== unitIdx);
+          }
+        }
+      } else {
+        nameParts = cols;
+      }
+    }
+
+    let name = stripUnwantedWords(nameParts.join(" ").trim(), config.unwantedWords);
+    name = stripTrailingPrice(name, config.stripPriceAtEnd);
+    if (!name) continue;
+
+    const evalRes = evaluateDoubleQtyRule(rawQty, unit, name, config, defaultDoubleMode);
+    name = applyAllReplacements(name, config, replacements);
+    if (!name) continue;
+
+    list.push({
+      rawName: name,
+      qty: evalRes.qty,
+      detectedUnit: unit,
+      isAlreadyDoubled: evalRes.isAlreadyDoubled,
+      appliedMultiplier: evalRes.appliedMultiplier,
+    });
+  }
+
+  return list;
+}
+
+export function parseFormatAkumaucantik(
+  text: string,
+  replacements: SupplierTextReplacement[],
+  config: SupplierConfig
+): ParsedIncomingLineItem[] {
+  return parseFormatQtyUnitName(text, replacements, config, "unit_and_keyword");
+}
+
+export function parseFormatKim(
+  text: string,
+  replacementsKim: SupplierTextReplacement[],
+  replacementsGlobal: SupplierTextReplacement[],
+  config: SupplierConfig
+): ParsedIncomingLineItem[] {
+  const lines = text.split(/\r?\n/);
+  const list: ParsedIncomingLineItem[] = [];
   let currentProductName = "";
 
-  for (let line of lines) {
-    let row = line.trim();
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    if (shouldSkipLineByConfig(trimmed, config)) continue;
+
+    const row = cleanInputLine(trimmed, config);
     if (!row) continue;
 
-    // Check if row is a quantity line
-    if (/^\d+\s*X\s*Rp/i.test(row)) {
-      let qty = parseInt(row.split(/\s*X\s*/i)[0], 10);
-      if (isNaN(qty)) qty = 1;
+    // Check if row is a quantity line (e.g. "1 X Rp50000")
+    if (/^\d+\s*[X×]\s*Rp/i.test(row)) {
+      let rawQty = parseInt(row.split(/\s*[X×]\s*/i)[0], 10);
+      if (isNaN(rawQty) || rawQty <= 0) rawQty = 1;
 
       if (currentProductName !== "") {
         let finalName = currentProductName.trim();
-        
-        let isAlreadyDoubled = false;
-        // Check dynamic doubling keywords for KIM
-        const shouldDouble = config.doubleKeywords.some(
-          (kw) => finalName.toUpperCase().includes(kw.toUpperCase().trim())
+        const evalRes = evaluateDoubleQtyRule(
+          rawQty,
+          "",
+          finalName,
+          config,
+          "keyword_only"
         );
 
-        if (shouldDouble) {
-          qty *= 2;
-          isAlreadyDoubled = true;
+        finalName = applyAllReplacements(
+          finalName,
+          config,
+          replacementsGlobal,
+          replacementsKim
+        );
+
+        if (finalName) {
+          list.push({
+            rawName: finalName,
+            qty: evalRes.qty,
+            isAlreadyDoubled: evalRes.isAlreadyDoubled,
+            appliedMultiplier: evalRes.appliedMultiplier,
+          });
         }
-
-        // Apply KIM replacements first
-        finalName = applyGlobalReplacements(finalName, replacementsKim);
-        // Apply Global replacements second
-        finalName = applyGlobalReplacements(finalName, replacementsGlobal);
-
-        list.push({ rawName: finalName, qty, isAlreadyDoubled });
         currentProductName = "";
       }
-    } else if (/^-?\d+(\.\d+)?$/.test(row)) {
-      if (currentProductName !== "") {
-        currentProductName += " " + row;
-      } else {
-        currentProductName = row;
-      }
     } else {
-      if (currentProductName !== "") {
-        currentProductName += " " + row;
-      } else {
-        currentProductName = row;
-      }
+      currentProductName = currentProductName
+        ? `${currentProductName} ${row}`
+        : row;
     }
   }
 
   // Add the last product if exists
   if (currentProductName !== "") {
-    let finalName = applyGlobalReplacements(currentProductName, replacementsKim);
-    finalName = applyGlobalReplacements(finalName, replacementsGlobal);
-    list.push({ rawName: finalName, qty: 1 });
+    const finalName = applyAllReplacements(
+      currentProductName,
+      config,
+      replacementsGlobal,
+      replacementsKim
+    );
+    if (finalName) {
+      const evalRes = evaluateDoubleQtyRule(1, "", finalName, config, "keyword_only");
+      list.push({
+        rawName: finalName,
+        qty: evalRes.qty,
+        isAlreadyDoubled: evalRes.isAlreadyDoubled,
+        appliedMultiplier: evalRes.appliedMultiplier,
+      });
+    }
   }
 
   return list;
 }
 
-export function parseFormatShopee(text: string, replacements: { old: string; new: string }[], config: SupplierConfig) {
+export function parseFormatShopee(
+  text: string,
+  replacements: SupplierTextReplacement[],
+  config: SupplierConfig
+): ParsedIncomingLineItem[] {
   const lines = text.split(/\r?\n/);
-  const list: { rawName: string; qty: number; detectedUnit?: string; isAlreadyDoubled?: boolean }[] = [];
+  const list: ParsedIncomingLineItem[] = [];
 
   let productName = "";
   let variation = "";
   let quantity = "";
 
-  const specialProducts = config.doubleKeywords;
-  const unwantedWords = config.unwantedWords || [];
+  const productKeywords =
+    config.productLineKeywords && config.productLineKeywords.length > 0
+      ? config.productLineKeywords
+      : DEFAULT_SHOPEE_PRODUCT_KEYWORDS;
 
   function isProductLine(line: string) {
-    const keywords = [
-      "MSBS",
-      "Softlens Case",
-      "Kotak",
-      "Tempat Softlens",
-      "Softlens",
-      "FREE",
-      "Case Softlens",
-    ];
     const upper = line.toUpperCase();
-    return keywords.some((k) => upper.includes(k.toUpperCase()));
+    return productKeywords.some((k) => k.trim() && upper.includes(k.trim().toUpperCase()));
   }
 
   function flushCurrentEntry() {
-    if (productName && variation && quantity) {
-      let finalQty = parseInt(quantity, 10);
-      if (isNaN(finalQty)) finalQty = 1;
+    if (productName && (variation || quantity)) {
+      let rawQty = parseInt(quantity, 10);
+      if (isNaN(rawQty) || rawQty <= 0) rawQty = 1;
 
-      const hasSpecial = specialProducts.some((sp) =>
-        productName.toLowerCase().includes(sp.toLowerCase().trim()),
+      let combinedName = variation
+        ? `${productName} Variasi: ${variation}`
+        : productName;
+
+      const evalRes = evaluateDoubleQtyRule(
+        rawQty,
+        "",
+        combinedName,
+        config,
+        "keyword_only"
       );
-      if (hasSpecial) {
-        finalQty *= 2;
+
+      combinedName = applyAllReplacements(combinedName, config, replacements);
+      if (combinedName) {
+        list.push({
+          rawName: combinedName,
+          qty: evalRes.qty,
+          isAlreadyDoubled: evalRes.isAlreadyDoubled,
+          appliedMultiplier: evalRes.appliedMultiplier,
+        });
       }
-
-      let rawName = `${productName} Variasi: ${variation}`;
-      rawName = applyGlobalReplacements(rawName, replacements);
-
-      list.push({
-        rawName: rawName,
-        qty: finalQty,
-        isAlreadyDoubled: hasSpecial,
-      });
 
       productName = "";
       variation = "";
@@ -214,15 +620,13 @@ export function parseFormatShopee(text: string, replacements: { old: string; new
     }
   }
 
-  for (let line of lines) {
-    let cleanLine = line.trim();
-    if (!cleanLine) continue;
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    if (shouldSkipLineByConfig(trimmed, config)) continue;
 
-    unwantedWords.forEach((word) => {
-      // Replace all occurrences of word
-      const escaped = word.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
-      cleanLine = cleanLine.replace(new RegExp(escaped, 'gi'), "").trim();
-    });
+    const cleanLine = cleanInputLine(trimmed, config);
+    if (!cleanLine) continue;
 
     if (/^\[Grosir\]/i.test(cleanLine)) {
       flushCurrentEntry();
@@ -242,12 +646,12 @@ export function parseFormatShopee(text: string, replacements: { old: string; new
       continue;
     }
 
-    if (/^x\d+/i.test(cleanLine)) {
-      quantity = cleanLine.replace(/x/i, "").trim();
+    if (/^[x×]\s*\d+/i.test(cleanLine)) {
+      quantity = cleanLine.replace(/[x×]/i, "").trim();
       continue;
     }
 
-    if (/^Rp[\d\.]+/i.test(cleanLine.replace(/\s+/g, ""))) {
+    if (/^Rp[\d\.,]+/i.test(cleanLine.replace(/\s+/g, ""))) {
       flushCurrentEntry();
       continue;
     }
@@ -257,32 +661,32 @@ export function parseFormatShopee(text: string, replacements: { old: string; new
   return list;
 }
 
-export function parseFormatSisse(text: string, replacements: { old: string; new: string }[], config: SupplierConfig) {
+export function parseFormatSisse(
+  text: string,
+  replacements: SupplierTextReplacement[],
+  config: SupplierConfig
+): ParsedIncomingLineItem[] {
   const lines = text.split(/\r?\n/);
-  const list: { rawName: string; qty: number; detectedUnit?: string; isAlreadyDoubled?: boolean }[] = [];
+  const list: ParsedIncomingLineItem[] = [];
+  const unitRegexStr = buildUnitRegexPart(config);
+  const directRegex = new RegExp(`^(\\d+)\\s*(${unitRegexStr})?(?:\\s+|(?=[A-Za-z]))(.+)$`, "i");
 
-  const doubleUnits = config.doubleUnits || [];
-  const doubleKeywords = config.doubleKeywords || [];
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    if (shouldSkipLineByConfig(trimmed, config)) continue;
 
-  for (let line of lines) {
-    let cleanLine = line.trim();
-    if (!cleanLine) continue;
-
-    // 1. Skip jika ada tanda silang (❌)
-    if (/❌/.test(cleanLine)) continue;
-
-    // 2. Bersihkan emoji centang / bullet point
-    cleanLine = cleanLine.replace(/^[•\-\*]\s*/, "");
-    cleanLine = cleanLine.replace(/✅|[\u2705\u2611\uFE0F\u2611]/g, "");
-    cleanLine = cleanLine.replace(/\s+/g, " ").trim();
+    const cleanLine = cleanInputLine(trimmed, config);
     if (!cleanLine) continue;
 
     // A. Format MINUS Legacy: MINUS [name] [power] [qty] [Rp...]
     if (/^MINUS\b/i.test(cleanLine)) {
-      const match = cleanLine.match(/^MINUS\s+([\s\S]*?)\s+(\d+(?:\.\d+)?)\s+(\d+)(?:\s*Rp.*)?$/i);
+      const match = cleanLine.match(
+        /^MINUS\s+([\s\S]*?)\s+(\d+(?:\.\d+)?)\s+(\d+)(?:\s*Rp.*)?$/i
+      );
       if (match) {
-        let name = match[1].trim();
-        let powerNum = parseFloat(match[2]);
+        const name = match[1].trim();
+        const powerNum = parseFloat(match[2]);
         let minusValue = "";
         if (match[2].includes(".")) {
           minusValue = "-" + powerNum.toFixed(2);
@@ -291,20 +695,27 @@ export function parseFormatSisse(text: string, replacements: { old: string; new:
         } else {
           minusValue = "-" + powerNum.toFixed(2);
         }
-        let qty = parseInt(match[3], 10);
+        const rawQty = parseInt(match[3], 10);
         let finalName = `${name} ${minusValue}`.trim();
-        finalName = applyGlobalReplacements(finalName, replacements);
+        finalName = applyAllReplacements(finalName, config, replacements);
 
-        let isAlreadyDoubled = false;
-        const shouldDouble = doubleKeywords.length > 0 && doubleKeywords.some(
-          (kw) => kw && finalName.toLowerCase().includes(kw.toLowerCase().trim())
+        const defaultMode: DoubleQtyRuleMode =
+          (config.doubleKeywords || []).length > 0 ? "keyword_only" : "off";
+        const evalRes = evaluateDoubleQtyRule(
+          rawQty,
+          "btl",
+          finalName,
+          config,
+          defaultMode
         );
-        if (shouldDouble) {
-          qty *= 2;
-          isAlreadyDoubled = true;
-        }
 
-        list.push({ rawName: finalName, qty, detectedUnit: "btl", isAlreadyDoubled });
+        list.push({
+          rawName: finalName,
+          qty: evalRes.qty,
+          detectedUnit: "btl",
+          isAlreadyDoubled: evalRes.isAlreadyDoubled,
+          appliedMultiplier: evalRes.appliedMultiplier,
+        });
         continue;
       }
     }
@@ -313,110 +724,138 @@ export function parseFormatSisse(text: string, replacements: { old: string; new:
     if (/^NORMAL\b/i.test(cleanLine)) {
       const match = cleanLine.match(/^NORMAL\s+([\s\S]*?)\s+(\d+)(?:\s*Rp.*)?$/i);
       if (match) {
-        let name = match[1].trim();
-        let qty = parseInt(match[2], 10);
+        const name = match[1].trim();
+        const rawQty = parseInt(match[2], 10);
         let finalName = `${name} -0.00`.trim();
-        finalName = applyGlobalReplacements(finalName, replacements);
+        finalName = applyAllReplacements(finalName, config, replacements);
 
-        let isAlreadyDoubled = false;
-        const shouldDouble = doubleKeywords.length > 0 && doubleKeywords.some(
-          (kw) => kw && finalName.toLowerCase().includes(kw.toLowerCase().trim())
+        const defaultMode: DoubleQtyRuleMode =
+          (config.doubleKeywords || []).length > 0 ? "keyword_only" : "off";
+        const evalRes = evaluateDoubleQtyRule(
+          rawQty,
+          "btl",
+          finalName,
+          config,
+          defaultMode
         );
-        if (shouldDouble) {
-          qty *= 2;
-          isAlreadyDoubled = true;
-        }
 
-        list.push({ rawName: finalName, qty, detectedUnit: "btl", isAlreadyDoubled });
+        list.push({
+          rawName: finalName,
+          qty: evalRes.qty,
+          detectedUnit: "btl",
+          isAlreadyDoubled: evalRes.isAlreadyDoubled,
+          appliedMultiplier: evalRes.appliedMultiplier,
+        });
         continue;
       }
     }
 
     // C. Format Langsung / Direct: [qty][unit] [Nama Produk...]
-    // e.g. "1psg Softlens JISSEO Idol Desire Ocean Blue -3.50"
-    // e.g. "5psg Softlens JISSEO Idol Desire Amber Gray -0.00"
-    // e.g. "3psg Softlens JISSEO Idol Desire Euro Gray -0.00"
-    // e.g. "1 psg Softlens ...", "2 pasang ...", "10 btl ...", "1 ..."
-    const directMatch = cleanLine.match(/^(\d+)\s*(pasang|psg|ps|pair|pairs|botol|btl|pcs|pc|box|kotak|x)?\s*(.+)$/i);
+    const directMatch = cleanLine.match(directRegex);
     if (directMatch) {
-      let qty = parseInt(directMatch[1], 10);
-      const unit = directMatch[2] ? directMatch[2].toLowerCase() : "";
-      let name = directMatch[3].trim();
-
-      // Bersihkan harga di ujung baris jika ada (e.g. Rp 50.000 atau @ 50000)
-      name = name.replace(/\s*(?:@\s*|Rp\s*)[\d\.\,]+$/i, "").trim();
-
-      let isAlreadyDoubled = false;
-      const isDoubleUnit = doubleUnits.length > 0 && doubleUnits.some((u) => u && u.toLowerCase().trim() === unit);
-      const hasDoubleKeyword = doubleKeywords.length > 0 && doubleKeywords.some(
-        (kw) => kw && name.toLowerCase().includes(kw.toLowerCase().trim())
+      const rawQty = parseInt(directMatch[1], 10);
+      const unit = directMatch[2] ? directMatch[2].toLowerCase().trim() : "";
+      let name = stripTrailingPrice(
+        directMatch[3].trim(),
+        config.stripPriceAtEnd !== false
       );
 
-      // Hanya double jika unit terdaftar di aturan doubleUnits Sisse
-      if (isDoubleUnit) {
-        if (doubleKeywords.length === 0 || hasDoubleKeyword) {
-          qty *= 2;
-          isAlreadyDoubled = true;
-        }
-      }
+      const fallbackMode: DoubleQtyRuleMode =
+        (config.doubleKeywords || []).length === 0 ? "unit_only" : "unit_and_keyword";
+      const evalRes = evaluateDoubleQtyRule(rawQty, unit, name, config, fallbackMode);
 
-      name = applyGlobalReplacements(name, replacements);
-      list.push({ rawName: name, qty, detectedUnit: unit, isAlreadyDoubled });
+      name = applyAllReplacements(name, config, replacements);
+      if (name) {
+        list.push({
+          rawName: name,
+          qty: evalRes.qty,
+          detectedUnit: unit,
+          isAlreadyDoubled: evalRes.isAlreadyDoubled,
+          appliedMultiplier: evalRes.appliedMultiplier,
+        });
+      }
       continue;
     }
 
     // D. Fallback jika hanya nama produk tanpa awalan angka
-    let fallbackName = applyGlobalReplacements(cleanLine, replacements);
-    list.push({ rawName: fallbackName, qty: 1, isAlreadyDoubled: false });
+    const fallbackName = applyAllReplacements(
+      stripTrailingPrice(cleanLine, config.stripPriceAtEnd !== false),
+      config,
+      replacements
+    );
+    if (fallbackName) {
+      const evalRes = evaluateDoubleQtyRule(1, "", fallbackName, config, "off");
+      list.push({
+        rawName: fallbackName,
+        qty: evalRes.qty,
+        isAlreadyDoubled: evalRes.isAlreadyDoubled,
+        appliedMultiplier: evalRes.appliedMultiplier,
+      });
+    }
   }
 
   return list;
 }
 
-export function parseFormatAnna(text: string, replacements: { old: string; new: string }[], config: SupplierConfig) {
-  const lines = text.split(/\r?\n/);
-  const list: { rawName: string; qty: number; detectedUnit?: string; isAlreadyDoubled?: boolean }[] = [];
+export function parseFormatAnna(
+  text: string,
+  replacements: SupplierTextReplacement[],
+  config: SupplierConfig
+): ParsedIncomingLineItem[] {
+  return parseFormatQtyUnitName(text, replacements, config, "unit_only");
+}
 
-  for (let line of lines) {
-    let cleanLine = line.trim();
-    if (!cleanLine) continue;
-
-    // 1. Jika ada tanda silang (❌), langsung SKIP
-    if (/❌/.test(cleanLine)) continue;
-
-    // 2. Bersihkan dari emoji centang atau checkbox dan simbol aneh lainnya
-    cleanLine = cleanLine.replace(/✅|[\u2705\u2611\uFE0F\u2611]/g, "");
-
-    // 3. Bersihkan spasi berlebih
-    cleanLine = cleanLine.replace(/\s+/g, " ").trim();
-    if (!cleanLine) continue;
-
-    // 4. Cocokkan format: [angka][pasang/botol/psg/btl] [nama barang]
-    const match = cleanLine.match(
-      /^(\d+)\s*(pasang|psg|botol|btl|ps)?\s*(.+)$/i,
-    );
-    if (!match) continue;
-
-    let qty = parseInt(match[1], 10);
-    const unit = match[2] ? match[2].toLowerCase() : "";
-    let name = match[3].trim();
-
-    let isAlreadyDoubled = false;
-    const shouldDouble = config.doubleUnits.some(
-      (u) => u.toLowerCase().trim() === unit
-    );
-
-    if (shouldDouble) {
-      qty *= 2;
-      isAlreadyDoubled = true;
-    }
-
-    name = applyGlobalReplacements(name, replacements);
-
-    list.push({ rawName: name, qty, detectedUnit: unit, isAlreadyDoubled });
+/**
+ * Unified dispatcher: parses raw text according to the supplier profile's configured pasteFormat & rules.
+ */
+export function parseIncomingTextByConfig(
+  text: string,
+  config: SupplierConfig,
+  globalReplacements: SupplierTextReplacement[],
+  legacyExtraReplacements?: SupplierTextReplacement[]
+): ParsedIncomingLineItem[] {
+  const format = config.pasteFormat || "qty-unit-name";
+  switch (format) {
+    case "qty-unit-name":
+      return parseFormatQtyUnitName(
+        text,
+        globalReplacements,
+        config,
+        config.doubleQtyMode || "unit_and_keyword"
+      );
+    case "name-qty-unit":
+      return parseFormatNameQtyUnit(
+        text,
+        globalReplacements,
+        config,
+        config.doubleQtyMode || "unit_or_keyword"
+      );
+    case "tab-qty-name":
+      return parseFormatTabQtyName(
+        text,
+        globalReplacements,
+        config,
+        config.doubleQtyMode || "unit_or_keyword"
+      );
+    case "normal-minus-sisse":
+      return parseFormatSisse(text, globalReplacements, config);
+    case "kim-multiline":
+      return parseFormatKim(
+        text,
+        legacyExtraReplacements || [],
+        globalReplacements,
+        config
+      );
+    case "shopee-invoice":
+      return parseFormatShopee(text, globalReplacements, config);
+    default:
+      return parseFormatQtyUnitName(
+        text,
+        globalReplacements,
+        config,
+        config.doubleQtyMode || "unit_and_keyword"
+      );
   }
-
-  return list;
 }
 
 export const GENERIC_MATCH_WORDS = new Set([
